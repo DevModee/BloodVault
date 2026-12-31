@@ -1,0 +1,150 @@
+namespace vault.bases.tests
+
+priv const NOW: f64 = 1798718400.0
+
+priv fn sample() -> vault.index.Index {
+    vault.index.build([
+        vault.index.Note.new("Books/Dune.md", "---\ntags: [book, book/scifi]\nstatus: done\nprice: 12.5\nage: 5\nread: 2026-12-30\nauthor: \"[[Herbert]]\"\nowned: true\n---\nSee [[Textbook]]"),
+        vault.index.Note.new("Books/Emma.md", "---\ntags:\n  - book\nstatus: reading\nprice: 8\nage: 4\nread: 2026-11-02\nowned: false\ngenres: [novel, \"love, class\"]\n---\n"),
+        vault.index.Note.new("Required Reading/Logic.md", "---\nstatus: planned\nprice: 30\n---\n#book"),
+        vault.index.Note.new("Textbook.md", "Nothing"),
+        vault.index.Note.new("People/Herbert.md", "Writer")], [])
+}
+
+priv fn view(body: str) -> vault.bases.Shown { vault.bases.run(sample(), "views:\n  - type: table\n$body", NOW) }
+
+priv fn names(s: vault.bases.Shown) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in s.groups { for r in g.rows { out.push(r[0].text.clone()) } }
+    out
+}
+
+priv fn kept(filter: str) -> Vec<str> { names(view("    filters:\n      and:\n        - '${filter.replace("'", "''")}'\n")) }
+
+/// What `formula` gives for Dune.
+priv fn worth(formula: str) -> str {
+    let s = vault.bases.run(sample(), "formulas:\n  x: '${formula.replace("'", "''")}'\nviews:\n  - type: table\n    filters: file.basename == \"Dune\"\n    order: [formula.x]\n", NOW)
+    if !s.error.is_empty() { return s.error.clone() }
+    if s.groups[0].rows[0][0].check is .Some(b) { if b { "true" } else { "false" } } else { s.groups[0].rows[0][0].text.clone() }
+}
+
+test "the example of the Obsidian documentation" {
+    let source = "filters:\n  or:\n    - file.hasTag(\"tag\")\n    - and:\n        - file.hasTag(\"book\")\n        - file.hasLink(\"Textbook\")\n    - not:\n        - file.hasTag(\"book\")\n        - file.inFolder(\"Required Reading\")\nformulas:\n  formatted_price: 'if(price, price.toFixed(2) + \" dollars\")'\n  ppu: \"(price / age).toFixed(2)\"\nproperties:\n  status:\n    displayName: Status\n  formula.formatted_price:\n    displayName: \"Price\"\n  file.ext:\n    displayName: Extension\nsummaries:\n  customAverage: 'values.mean().round(3)'\nviews:\n  - type: table\n    name: \"My table\"\n    limit: 10\n    groupBy:\n      property: note.age\n      direction: DESC\n    filters:\n      and:\n        - 'status != \"other\"'\n        - or:\n            - \"formula.ppu > 5\"\n            - \"price > 2.1\"\n    order:\n      - file.name\n      - file.ext\n      - note.age\n      - formula.ppu\n      - formula.formatted_price\n    summaries:\n      formula.ppu: Average\n      note.age: customAverage\n"
+    let s = vault.bases.run(sample(), source, NOW)
+    assert s.error == ""
+    assert s.names == ["My table"]
+    assert s.headings == ["Name", "Extension", "age", "ppu", "Price"]
+    assert names(s) == ["Dune"]
+    assert s.groups[0].title == "5"
+    let row = s.groups[0].rows[0].clone()
+    assert row[0].path == "Books/Dune.md"
+    assert row[3].text == "2.50" && row[4].text == "12.50 dollars"
+    assert s.totals[2] == "customAverage 5"
+}
+
+test "filters read tags, folders, links, dates and truth values" {
+    assert kept("file.hasTag(\"book\")") == ["Dune", "Emma", "Logic"]
+    assert kept("file.hasTag(\"scifi\")").is_empty()
+    assert kept("file.hasTag(\"book/scifi\", \"nope\")") == ["Dune"]
+    assert kept("file.inFolder(\"Books\")") == ["Dune", "Emma"]
+    assert kept("file.inFolder(\"Book\")").is_empty()
+    assert kept("file.hasLink(\"Textbook\")") == ["Dune"]
+    assert kept("author == link(\"Herbert\")") == ["Dune"]
+    assert kept("read > today() - \"1 week\"") == ["Dune"]
+    assert kept("read < \"2026-12-01\"") == ["Emma"]
+    assert kept("owned") == ["Dune"]
+    assert kept("owned == false") == ["Emma"]
+    assert kept("genres.contains(\"love, class\")") == ["Emma"]
+    assert kept("price >= 8 && !(status == \"planned\")") == ["Dune", "Emma"]
+    assert kept("file.name == \"Emma.md\" || file.path == \"Textbook.md\"") == ["Emma", "Textbook"]
+    assert kept("!price && file.folder == \"\"") == ["Textbook"]
+}
+
+test "formulas keep the types of their values" {
+    assert worth("1 + 2 * 3 - 4 / 2") == "5"
+    assert worth("-(2 + 3) % 3") == "-2"
+    assert worth("price / 0") == ""
+    assert worth("\"a\" + 1 + 2") == "a12"
+    assert worth("(2.5).round()") == "3"
+    assert worth("(2.3333).round(2)") == "2.33"
+    assert worth("\"hello wórld\".title()") == "Hello Wórld"
+    assert worth("\"wórld\".length") == "5"
+    assert worth("\"wórld\".slice(1, -1)") == "órl"
+    assert worth("\"a-b\".split(\"-\").reverse().join(\"+\")") == "b+a"
+    assert worth("[3, 1, 2, 1].unique().sort()") == "1, 2, 3"
+    assert worth("[1, 2, 3].filter(value > 1).map(value * 10)") == "20, 30"
+    assert worth("[1, 2, 3].reduce(acc + value, 0)") == "6"
+    assert worth("[1, [2, 3]].flat()[2]") == "3"
+    assert worth("max(1, price, 3)") == "12.5"
+    assert worth("note[\"status\"].upper()") == "DONE"
+    assert worth("number(\"7\") + number(true)") == "8"
+    assert worth("author.linksTo(file(\"Herbert\"))") == "true"
+    assert worth("missing.isEmpty()") == "true"
+    assert worth("if(missing, 1)") == ""
+}
+
+test "dates move by calendar and spans by the clock" {
+    assert worth("today()") == "2026-12-31"
+    assert worth("date(\"2024-12-01\") + \"1M\" + \"4h\" + \"3m\"") == "2025-01-01 04:03"
+    assert worth("date(\"2024-01-31\") + \"1 month\"") == "2024-02-29"
+    assert worth("read + \"7d\"") == "2027-01-06"
+    assert worth("today() - read") == "1 day"
+    assert worth("(today() - read).hours") == "24"
+    assert worth("read.format(\"DD/MM/YYYY\")") == "30/12/2026"
+    assert worth("read.year + read.month + read.day") == "2068"
+    assert worth("date(\"2026-12-28\").relative()") == "3 days ago"
+    assert worth("now().date() == today()") == "true"
+}
+
+test "what cannot be worked out is named and no rows are shown" {
+    for bad in ["foo(1)", "price.nope()", "price +", "file.unknown", "formula.gone", "price == /a/", "\"open", "random()"] {
+        let s = vault.bases.run(sample(), "formulas:\n  x: '${bad.replace("'", "''")}'\nviews:\n  - type: table\n    order: [formula.x]\n", NOW)
+        assert !s.error.is_empty()
+        assert s.groups.is_empty()
+    }
+    assert !vault.bases.run(sample(), "views:\n  - type: map\n", NOW).error.is_empty()
+    assert !vault.bases.run(sample(), "views:\n  - type: table\n", NOW, vault.index.NONE, 0, "", 1).error.is_empty()
+    assert !vault.bases.run(sample(), "views:\n\t- type: table\n", NOW).error.is_empty()
+}
+
+test "a formula that names itself ends" {
+    let s = vault.bases.run(sample(), "formulas:\n  a: formula.b\n  b: formula.a + 1\nviews:\n  - type: table\n    order: [formula.a]\n", NOW)
+    assert s.error == ""
+    let long = "1${"+1".repeat(400)}"
+    assert !worth(long).is_empty()
+    assert vault.bases.run(sample(), "formulas:\n  a: '${"(".repeat(200)}1'\nviews:\n  - type: table\n", NOW).error.contains("nested")
+}
+
+test "sorting, grouping, limits and totals" {
+    let s = view("    order: [file.name, price]\n    sort:\n      - property: price\n        direction: DESC\n    summaries:\n      price: Sum\n")
+    assert names(s) == ["Logic", "Dune", "Emma", "Herbert", "Textbook"]
+    assert s.totals == ["", "Sum 50.5"]
+    assert s.count == 5
+    let cut = view("    limit: 2\n    sort:\n      - property: price\n        direction: ASC\n")
+    assert names(cut) == ["Emma", "Dune"]
+    let g = view("    groupBy:\n      property: status\n      direction: DESC\n")
+    let titles: Vec<str> = []
+    for x in g.groups { titles.push(x.title.clone()) }
+    assert titles == ["reading", "planned", "done", "No value"]
+    let manual = view("    groupBy: status\n    groupOrder: [done, reading]\n")
+    assert names(manual) == ["Dune", "Emma"]
+}
+
+test "views are picked by place or by name, and this is the note around the base" {
+    let ix = sample()
+    let source = "views:\n  - type: table\n    name: All\n  - type: list\n    name: Linked\n    filters: file.hasLink(this.file)\n"
+    let textbook = ix.find_path("Textbook.md") ?? 0
+    let s = vault.bases.run(ix, source, NOW, textbook, 1)
+    assert s.kind == "list" && s.names == ["All", "Linked"]
+    assert names(s) == ["Dune"]
+    assert vault.bases.run(ix, source, NOW, textbook, 0, "Linked").at == 1
+    assert vault.bases.run(ix, source, NOW, textbook, 9).at == 1
+}
+
+test "cells lead where their value does" {
+    let s = view("    filters: file.basename == \"Dune\"\n    order: [file.name, author, owned]\n")
+    let row = s.groups[0].rows[0].clone()
+    assert row[0].text == "Dune" && row[0].path == "Books/Dune.md"
+    assert row[1].text == "Herbert" && row[1].path == "People/Herbert.md"
+    assert row[2].check == .Some(true)
+}

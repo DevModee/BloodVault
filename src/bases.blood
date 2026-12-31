@@ -1,0 +1,1088 @@
+/// Obsidian bases: the notes of the vault seen through filters, formulas and views written in
+/// YAML. A base that uses something this module does not know shows why, never part of the rows.
+namespace vault.bases
+
+/// Rows laid out for one view. The rest are counted.
+pub const ROWS_SHOWN: u64 = 1000
+priv const DEPTH: u64 = 40
+priv const DAY: f64 = 86400.0
+
+priv enum Kind { Null, Flag, Num, Text, Day, Span, List, Link, Web, File }
+
+/// A value of a formula. `num` holds a number, a truth value, or the seconds of a date or span.
+priv struct Val {
+    kind: Kind = .Null
+    text: str = ""
+    num: f64 = 0.0
+    /// The date has a time of day.
+    clock: bool = false
+    /// Calendar months of a span, apart from its seconds.
+    months: i64 = 0
+    id: u32 = vault.index.NONE
+    label: str = ""
+    items: Vec<Val> = []
+}
+
+priv fn flag(b: bool) -> Val { Val { kind: .Flag, num: if b { 1.0 } else { 0.0 } } }
+priv fn num(x: f64) -> Val { if std.f64.is_finite(x) { Val { kind: .Num, num: x } } else { Val {} } }
+priv fn words(s: str) -> Val { Val { kind: .Text, text: s.clone() } }
+priv fn list(move items: Vec<Val>) -> Val { Val { kind: .List, items: move items } }
+priv fn file(id: u32) -> Val { if id == vault.index.NONE { Val {} } else { Val { kind: .File, id } } }
+priv fn day(secs: f64, clock: bool) -> Val { Val { kind: .Day, num: secs, clock } }
+
+priv struct Expr { op: str, arg: str = "", num: f64 = 0.0, a: u64 = 0, b: u64 = 0, args: Vec<u64> = [] }
+
+priv enum Mark { Num, Str, Name, Sign }
+priv struct Token { mark: Mark, text: str }
+
+/// Every expression of a base, parsed before any note is looked at.
+priv struct Program {
+    toks: Vec<Token> = []
+    pos: u64 = 0
+    nodes: Vec<Expr> = [Expr { op: "true" }]
+    formulas: Vec<(str, u64)> = []
+    why: str = ""
+}
+
+/// What is the same for every row.
+@derive(Copy)
+priv struct World { now: f64, this: u32 }
+
+/// The note a formula is worked out for, and the names a list function lends.
+priv struct Row { id: u32, props: vault.yaml.Node, scope: Vec<(str, Val)> = [] }
+
+/// The clock on the wall in `at`, a date with its time, as the seconds [[run]] takes.
+pub fn seconds(at: str) -> f64 { if day_of(at) is .Some(d) { d.num } else { 0.0 } }
+
+// Reading expressions.
+
+priv fn is_name(c: u8) -> bool { c == '_' || c == '$' || c >= 128 || std.text.is_ascii_alnum(c) }
+
+priv fn Program.lex(mut p: Program, s: str) -> bool {
+    p.toks.clear()
+    p.pos = 0
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if p.toks.len() >= 256 { p.why = "an expression that is too long"; return false }
+        let c = s.byte(i)
+        if c <= 32 { i += 1; continue }
+        let start = i
+        if c == '"' || c == '\'' {
+            let out = ""
+            i += 1
+            let from = i
+            while i < n && s.byte(i) != c {
+                if s.byte(i) == '\\' && i + 1 < n {
+                    out.push(s[from..i])
+                    let e = s.byte(i + 1)
+                    if e == 'n' { out.push("\n"); i += 2; from = i } else { from = i + 1; i += if e < 128 { 2 } else { 1 } }
+                    continue
+                }
+                i += 1
+            }
+            if i >= n { p.why = "text without its closing quote"; return false }
+            out.push(s[from..i])
+            i += 1
+            p.toks.push(Token { mark: .Str, text: move out })
+            continue
+        }
+        if std.text.is_ascii_digit(c) {
+            while i < n && (std.text.is_ascii_digit(s.byte(i)) || (s.byte(i) == '.' && i + 1 < n && std.text.is_ascii_digit(s.byte(i + 1)))) { i += 1 }
+            p.toks.push(Token { mark: .Num, text: s[start..i].clone() })
+            continue
+        }
+        if is_name(c) {
+            while i < n && is_name(s.byte(i)) { i += 1 }
+            p.toks.push(Token { mark: .Name, text: s[start..i].clone() })
+            continue
+        }
+        if i + 1 < n && s.byte(i + 1) < 128 && listed(PAIRS, s[i..i + 2].clone()) { i += 2 }
+        else if "()[].,+-*/%<>!".contains(s[i..i + 1]) { i += 1 }
+        else { p.why = s[i..i + 1].clone(); return false }
+        p.toks.push(Token { mark: .Sign, text: s[start..i].clone() })
+    }
+    true
+}
+
+priv fn Program.sign(p: Program) -> str {
+    if p.pos < p.toks.len() && p.toks[p.pos].mark is .Sign { p.toks[p.pos].text.clone() } else { "" }
+}
+priv fn Program.eat(mut p: Program, s: str) -> bool {
+    if p.sign() != s { return false }
+    p.pos += 1
+    true
+}
+priv fn Program.node(mut p: Program, move e: Expr) -> u64 {
+    p.nodes.push(move e)
+    p.nodes.len() - 1
+}
+
+/// Arguments up to the closing `end`.
+priv fn Program.args(mut p: Program, end: str, depth: u64) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    if p.eat(end) { return .Some(out) }
+    loop {
+        out.push(p.expr(1, depth + 1)?)
+        if p.eat(end) { return .Some(out) }
+        if !p.eat(",") { return .None }
+    }
+}
+
+priv const PAIRS: [str; 6] = ["==", "!=", ">=", "<=", "&&", "||"]
+priv const KINDS: [str; 4] = ["table", "list", "cards", "kanban"]
+priv const GLOBALS: [str; 10] = ["if", "date", "duration", "file", "link", "list", "max", "min", "number", "today"]
+priv const METHODS: [str; 46] = [
+    "isTruthy", "toString", "isType", "isEmpty", "contains", "containsAll", "containsAny", "startsWith", "endsWith",
+    "lower", "upper", "title", "trim", "replace", "repeat", "reverse", "slice", "split", "abs", "ceil", "floor", "round",
+    "toFixed", "date", "time", "format", "relative", "filter", "map", "reduce", "flat", "join", "sort", "unique",
+    "asFile", "linksTo", "asLink", "hasLink", "hasProperty", "hasTag", "inFolder", "keys", "values", "mean", "sum", "median",
+]
+
+priv fn listed(words: [str], word: str) -> bool {
+    for i in 0..words.len() { if words[i] == word { return true } }
+    false
+}
+
+priv fn Program.atom(mut p: Program, depth: u64) -> Option<u64> {
+    if depth > DEPTH { p.why = "an expression nested too deeply"; return .None }
+    if p.eat("(") {
+        let a = p.expr(1, depth + 1)?
+        return if p.eat(")") { .Some(a) } else { .None }
+    }
+    if p.eat("[") {
+        let args = p.args("]", depth)?
+        return .Some(p.node(Expr { op: "list", args: move args }))
+    }
+    if p.eat("!") { let a = p.unary(depth + 1)?; return .Some(p.node(Expr { op: "!", a })) }
+    if p.eat("-") { let a = p.unary(depth + 1)?; return .Some(p.node(Expr { op: "neg", a })) }
+    if p.pos >= p.toks.len() { return .None }
+    let word: str = p.toks[p.pos].text.clone()
+    match p.toks[p.pos].mark {
+        .Num => {
+            p.pos += 1
+            let x = std.num.parse_f64(word) ?? return .None
+            .Some(p.node(Expr { op: "num", num: x }))
+        }
+        .Str => { p.pos += 1; .Some(p.node(Expr { op: "str", arg: move word })) }
+        .Sign => .None
+        .Name => {
+            p.pos += 1
+            if p.eat("(") {
+                if !listed(GLOBALS, word) && word != "now" { p.why = "$word()"; return .None }
+                let args = p.args(")", depth)?
+                return .Some(p.node(Expr { op: "call", arg: move word, args: move args }))
+            }
+            if word == "true" || word == "false" || word == "null" { return .Some(p.node(Expr { op: word.clone() })) }
+            .Some(p.node(Expr { op: "name", arg: move word }))
+        }
+    }
+}
+
+priv fn Program.unary(mut p: Program, depth: u64) -> Option<u64> {
+    let a = p.atom(depth)?
+    loop {
+        if p.eat(".") {
+            if p.pos >= p.toks.len() || !(p.toks[p.pos].mark is .Name) { return .None }
+            let word: str = p.toks[p.pos].text.clone()
+            p.pos += 1
+            if p.eat("(") {
+                if !listed(METHODS, word) { p.why = "$word()"; return .None }
+                let args = p.args(")", depth)?
+                a = p.node(Expr { op: "method", arg: move word, a, args: move args })
+            } else { a = p.node(Expr { op: "get", arg: move word, a }) }
+        } else if p.eat("[") {
+            let b = p.expr(1, depth + 1)?
+            if !p.eat("]") { return .None }
+            a = p.node(Expr { op: "at", a, b })
+        } else { break }
+    }
+    .Some(a)
+}
+
+priv fn power(op: str) -> u64 {
+    match op {
+        "||" => 1
+        "&&" => 2
+        "==" | "!=" => 3
+        "<" | ">" | "<=" | ">=" => 4
+        "+" | "-" => 5
+        "*" | "/" | "%" => 6
+        _ => 0
+    }
+}
+
+priv fn Program.expr(mut p: Program, min: u64, depth: u64) -> Option<u64> {
+    if depth > DEPTH { p.why = "an expression nested too deeply"; return .None }
+    let a = p.unary(depth)?
+    loop {
+        let op = p.sign()
+        let at = power(op)
+        if at == 0 || at < min { break }
+        p.pos += 1
+        let b = p.expr(at + 1, depth + 1)?
+        a = p.node(Expr { op: move op, a, b })
+    }
+    .Some(a)
+}
+
+/// Reads one expression whole. When it cannot, `why` names the part.
+priv fn Program.read(mut p: Program, s: str) -> Option<u64> {
+    if !p.lex(s) { return .None }
+    if p.expr(1, 0) is .Some(at) && p.pos == p.toks.len() { return .Some(at) }
+    if p.why.is_empty() { p.why = s.clone() }
+    .None
+}
+
+/// A property as `order` and `groupBy` name it: `file.name`, `formula.total` or `note.due date`.
+priv fn Program.property(mut p: Program, name: str) -> u64 {
+    let (from, rest): (str, str) = if name.starts_with("file.") { ("file", name[5..name.len()].clone()) }
+        else if name.starts_with("formula.") { ("formula", name[8..name.len()].clone()) }
+        else if name.starts_with("note.") { ("note", name[5..name.len()].clone()) }
+        else { ("note", name.clone()) }
+    let a = p.node(Expr { op: "name", arg: move from })
+    p.node(Expr { op: "get", arg: move rest, a })
+}
+
+/// A filter is an expression, or lists of them under `and`, `or` and `not`.
+priv fn Program.filter(mut p: Program, n: vault.yaml.Node, depth: u64) -> Option<u64> {
+    if depth > DEPTH { p.why = "filters nested too deeply"; return .None }
+    match n.kind {
+        .Scalar => if n.text.trim().is_empty() { .Some(0) } else { p.read(n.text) }
+        .List => p.joined(n.items, "&&", depth)
+        .Map => {
+            let out: u64 = 0
+            for i in 0..n.keys.len() {
+                let word: str = n.keys[i].clone()
+                if word != "and" && word != "or" && word != "not" { p.why = move word; return .None }
+                let one: Vec<vault.yaml.Node> = if n.items[i].kind is .List { n.items[i].items.clone() }
+                    else if n.items[i].kind is .Scalar && n.items[i].text.is_empty() { [] } else { [n.items[i].clone()] }
+                let at = p.joined(one, if word == "and" { "&&" } else { "||" }, depth)?
+                if word == "not" && !one.is_empty() { at = p.node(Expr { op: "!", a: at }) }
+                out = if out == 0 { at } else { p.node(Expr { op: "&&", a: out, b: at }) }
+            }
+            .Some(out)
+        }
+    }
+}
+
+priv fn Program.joined(mut p: Program, items: Vec<vault.yaml.Node>, op: str, depth: u64) -> Option<u64> {
+    let out: u64 = 0
+    for i in 0..items.len() {
+        let at = p.filter(items[i], depth + 1)?
+        out = if i == 0 { at } else { p.node(Expr { op: op.clone(), a: out, b: at }) }
+    }
+    .Some(out)
+}
+
+// Values.
+
+priv fn digits(s: str, from: u64, to: u64) -> bool {
+    if to > s.len() { return false }
+    for i in from..to { if !std.text.is_ascii_digit(s.byte(i)) { return false } }
+    true
+}
+
+priv fn pair(s: str, from: u64) -> f64 { (std.num.parse_u64(s[from..from + 2]) ?? 0).to_f64() }
+
+/// `2026-12-31`, with an optional time after a `T` or a space. What follows the seconds, such
+/// as an offset, is left out: every date of a base is the clock on the wall.
+priv fn day_of(s: str) -> Option<Val> {
+    if s.len() < 10 || !digits(s, 0, 4) || s.byte(4) != '-' || !digits(s, 5, 7) || s.byte(7) != '-' || !digits(s, 8, 10) { return .None }
+    let date = std.time.parse_date(s[0..10].clone()) catch { std.Malformed { .. } => return .None }
+    let secs = std.time.days_from_civil(date).to_f64() * DAY
+    if s.len() == 10 { return .Some(day(secs, false)) }
+    if s.byte(10) != 'T' && s.byte(10) != ' ' { return .None }
+    if s.len() < 16 || !digits(s, 11, 13) || s.byte(13) != ':' || !digits(s, 14, 16) { return .None }
+    secs += pair(s, 11) * 3600.0 + pair(s, 14) * 60.0
+    if s.len() >= 19 && s.byte(16) == ':' && digits(s, 17, 19) { secs += pair(s, 17) }
+    .Some(day(secs, true))
+}
+
+/// `7d`, `1 week`, `2h`. An `M` is a month and an `m` is a minute.
+priv fn span_of(s: str) -> Option<Val> {
+    let t = s.trim()
+    let i: u64 = 0
+    if t.starts_with("-") { i = 1 }
+    while i < t.len() && (std.text.is_ascii_digit(t.byte(i)) || t.byte(i) == '.') { i += 1 }
+    let amount = std.num.parse_f64(t[0..i]) ?? return .None
+    let unit = t[i..t.len()].trim()
+    let out = Val { kind: .Span }
+    let months: i64 = match unit { "y" | "year" | "years" => 12, "M" | "month" | "months" => 1, _ => 0 }
+    if months > 0 {
+        if std.f64.abs(amount) > 12000.0 { return .None }
+        out.months = amount.to_i64() * months
+        return .Some(move out)
+    }
+    out.num = amount * match unit {
+        "w" | "week" | "weeks" => DAY * 7.0
+        "d" | "day" | "days" => DAY
+        "h" | "hour" | "hours" => 3600.0
+        "m" | "minute" | "minutes" => 60.0
+        "s" | "second" | "seconds" => 1.0
+        _ => return .None
+    }
+    if std.f64.abs(out.num) > DAY * 400000.0 { return .None }
+    .Some(move out)
+}
+
+/// The calendar behind a number of seconds.
+priv fn civil(secs: f64) -> std.time.DateTime {
+    let most = DAY * 106000.0
+    std.time.utc(std.time.Timestamp { ns: std.f64.clamp(secs, -most, most).to_i64() * 1_000_000_000 })
+}
+
+priv fn moved(d: Val, s: Val, sign: f64) -> Val {
+    let secs = d.num
+    if s.months != 0 {
+        let at = civil(secs)
+        let date = std.time.add_months_checked(at.date, s.months * sign.to_i64()) ?? return Val {}
+        secs = std.time.days_from_civil(date).to_f64() * DAY + (secs - (secs / DAY).floor() * DAY)
+    }
+    secs += s.num * sign
+    day(secs, d.clock || (s.num / DAY).fract() != 0.0)
+}
+
+/// A property as written in the frontmatter, with the type its spelling gives it.
+priv fn typed(n: vault.yaml.Node) -> Val {
+    match n.kind {
+        .List => { let out: Vec<Val> = []; for item in n.items { out.push(typed(item)) }; list(move out) }
+        .Map => words(shown_map(n))
+        .Scalar => {
+            let s: str = n.text.clone()
+            if s.starts_with("[[") && s.ends_with("]]") && s.len() > 4 {
+                let inner: str = s[2..s.len() - 2].clone()
+                return Val { kind: .Link, text: vault.scan.link_target(inner), label: vault.scan.link_label(inner) }
+            }
+            if vault.path.is_web_url(s) { return Val { kind: .Web, text: s.clone(), label: move s } }
+            if day_of(s) is .Some(d) { return d }
+            if n.quoted { return words(s) }
+            if s.is_empty() || s == "null" || s == "~" { return Val {} }
+            if s == "true" || s == "false" { return flag(s == "true") }
+            if (try { std.num.parse_f64(s)? }).ok() is .Some(x) && std.f64.is_finite(x) { return num(x) }
+            words(s)
+        }
+    }
+}
+
+priv fn shown_map(n: vault.yaml.Node) -> str {
+    let out = ""
+    for i in 0..n.keys.len() {
+        if i > 0 { out.push(", ") }
+        out.push("${n.keys[i]}: ${n.items[i].text}")
+    }
+    out
+}
+
+priv fn plural(n: i64, unit: str) -> str { if n == 1 || n == -1 { "$n $unit" } else { "$n ${unit}s" } }
+
+/// The largest unit that fits, as `3 days`.
+priv fn spelled(secs: f64) -> str {
+    let a = std.f64.abs(secs)
+    let (size, unit): (f64, str) = if a >= DAY * 365.0 { (DAY * 365.0, "year") } else if a >= DAY * 30.0 { (DAY * 30.0, "month") }
+        else if a >= DAY { (DAY, "day") } else if a >= 3600.0 { (3600.0, "hour") } else if a >= 60.0 { (60.0, "minute") } else { (1.0, "second") }
+    plural((secs / size).trunc().to_i64(), unit)
+}
+
+priv fn number_text(x: f64) -> str {
+    let out = ""
+    if x == x.trunc() && std.f64.abs(x) < 1.0e15 { std.text.push_i64(mut out, x.to_i64()) } else { std.text.push_f64_trimmed(mut out, x, 10) }
+    out
+}
+
+priv fn Val.shown(v: Val, ix: vault.index.Index) -> str {
+    match v.kind {
+        .Null => ""
+        .Flag => if v.num != 0.0 { "true" } else { "false" }
+        .Num => number_text(v.num)
+        .Text => v.text.clone()
+        .Day => vault.daily.stamp(if v.clock { "YYYY-MM-DD HH:mm" } else { "YYYY-MM-DD" }, civil(v.num)) ?? ""
+        .Span => if v.months != 0 { plural(v.months, "month") } else { spelled(v.num) }
+        .Link | .Web => if v.label.is_empty() { v.text.clone() } else { v.label.clone() }
+        .File => ix.notes[v.id.to_u64()].name.clone()
+        .List => {
+            let out = ""
+            for i in 0..v.items.len() { if i > 0 { out.push(", ") }; out.push(v.items[i].shown(ix)) }
+            out
+        }
+    }
+}
+
+priv fn Val.truth(v: Val) -> bool {
+    match v.kind {
+        .Null => false
+        .Flag | .Num => v.num != 0.0
+        .Text => !v.text.is_empty()
+        .List => !v.items.is_empty()
+        _ => true
+    }
+}
+
+priv fn Val.empty(v: Val) -> bool {
+    match v.kind { .Null => true, .Text => v.text.is_empty(), .List => v.items.is_empty(), _ => false }
+}
+
+priv fn Val.is_number(v: Val) -> bool { v.kind is .Num || v.kind is .Flag }
+
+/// The note a link or file leads to.
+priv fn note_of(ix: vault.index.Index, v: Val, from: u32) -> u32 {
+    match v.kind {
+        .File => v.id
+        .Link | .Text => ix.resolve(vault.scan.link_target(v.text), from) ?? vault.index.NONE
+        _ => vault.index.NONE
+    }
+}
+
+priv fn Val.points(v: Val) -> bool { v.kind is .File || v.kind is .Link }
+
+priv fn same(ix: vault.index.Index, a: Val, b: Val, from: u32) -> bool {
+    if a.points() || b.points() {
+        if a.kind is .Null || b.kind is .Null { return false }
+        let x = note_of(ix, a, from)
+        let y = note_of(ix, b, from)
+        if x != vault.index.NONE || y != vault.index.NONE { return x == y }
+        return vault.index.link_key(a.text) == vault.index.link_key(b.text)
+    }
+    if a.empty() && b.empty() { return true }
+    if a.is_number() && b.is_number() { return a.num == b.num }
+    if a.kind is .List && b.kind is .List {
+        if a.items.len() != b.items.len() { return false }
+        for i in 0..a.items.len() { if !same(ix, a.items[i], b.items[i], from) { return false } }
+        return true
+    }
+    if ordered(a, b) is .Some(at) { return at is .Equal }
+    false
+}
+
+priv fn by(x: f64, y: f64) -> std.Ordering { if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+
+/// The seconds of a span, with every month as thirty days.
+priv fn whole(v: Val) -> f64 { v.num + v.months.to_f64() * DAY * 30.0 }
+
+/// Which of two values comes first, when they can be compared.
+priv fn ordered(a: Val, b: Val) -> Option<std.Ordering> {
+    if a.is_number() && b.is_number() { return .Some(by(a.num, b.num)) }
+    if a.kind is .Day && b.kind is .Day { return .Some(by(a.num, b.num)) }
+    if a.kind is .Day && b.kind is .Text { let d = day_of(b.text)?; return .Some(by(a.num, d.num)) }
+    if a.kind is .Text && b.kind is .Day { let d = day_of(a.text)?; return .Some(by(d.num, b.num)) }
+    if a.kind is .Span && b.kind is .Span { return .Some(by(whole(a), whole(b))) }
+    if a.kind is .Span && b.kind is .Text { let d = span_of(b.text)?; return .Some(by(whole(a), whole(d))) }
+    if a.kind is .Text && b.kind is .Span { let d = span_of(a.text)?; return .Some(by(whole(d), whole(b))) }
+    if a.kind is .Text && b.kind is .Text { return .Some(a.text.cmp(b.text)) }
+    .None
+}
+
+/// The order of rows and groups. Values of different types fall back to how they read, and
+/// `empty` ones are handled by the caller.
+priv fn rank(ix: vault.index.Index, a: Val, b: Val) -> std.Ordering {
+    if ordered(a, b) is .Some(at) && !(a.kind is .Text) { return at }
+    vault.path.natural(a.shown(ix), b.shown(ix))
+}
+
+priv fn holds(ix: vault.index.Index, v: Val, want: Val, from: u32) -> bool {
+    match v.kind {
+        .Text => v.text.contains(want.shown(ix))
+        .List => { for item in v.items { if same(ix, item, want, from) { return true } }; false }
+        _ => false
+    }
+}
+
+// Working formulas out.
+
+priv fn property(props: vault.yaml.Node, name: str) -> Val {
+    for i in 0..props.keys.len() { if props.keys[i] == name { return typed(props.items[i]) } }
+    let low = std.text.lower(name)
+    for i in 0..props.keys.len() { if std.text.lower(props.keys[i]) == low { return typed(props.items[i]) } }
+    Val {}
+}
+
+priv fn file_field(ix: vault.index.Index, id: u32, name: str) -> Val {
+    if id == vault.index.NONE { return Val {} }
+    let note = ix.notes[id.to_u64()]
+    match name {
+        "file" => file(id)
+        "name" => words(vault.path.file_name(note.path))
+        "basename" => words(note.name)
+        "path" => words(note.path)
+        "folder" => words(vault.path.folder(note.path))
+        "ext" => words(if vault.path.extension_len(note.path) == 9 { "markdown" } else { "md" })
+        "size" => num(note.bytes.to_f64())
+        "mtime" => day_of(note.modified) ?? Val {}
+        "ctime" => if note.created is .Some(at) { day_of("$at") ?? Val {} } else { Val {} }
+        "tags" => { let out: Vec<Val> = []; for t in note.tags { out.push(words("#$t")) }; list(move out) }
+        "links" => {
+            let out: Vec<Val> = []
+            for i in 0..note.links.len() { out.push(if note.to[i] != vault.index.NONE { file(note.to[i]) } else { Val { kind: .Link, text: note.links[i].target.clone() } }) }
+            list(move out)
+        }
+        "backlinks" => {
+            let out: Vec<Val> = []
+            for i in 0..ix.len() { if i.to_u32() != id && ix.notes[i].to.contains(id) { out.push(file(i.to_u32())) } }
+            list(move out)
+        }
+        _ => Val {}
+    }
+}
+
+priv const FILE_FIELDS: [str; 12] = ["file", "name", "basename", "path", "folder", "ext", "size", "mtime", "ctime", "tags", "links", "backlinks"]
+
+/// Fields of `file` this module does not know are refused before any row is shown.
+priv fn Program.unknown(p: Program) -> Option<str> {
+    for e in p.nodes {
+        if e.op == "name" && e.arg == "formula" { continue }
+        if e.op != "get" { continue }
+        let owner = p.nodes[e.a]
+        if owner.op == "name" && owner.arg == "file" && !listed(FILE_FIELDS, e.arg) { return .Some("file.${e.arg}") }
+        if owner.op == "name" && owner.arg == "formula" {
+            let found = false
+            for f in p.formulas { if f.0 == e.arg { found = true } }
+            if !found { return .Some("formula.${e.arg}") }
+        }
+    }
+    .None
+}
+
+priv fn field(ix: vault.index.Index, v: Val, name: str) -> Val {
+    match v.kind {
+        .File => file_field(ix, v.id, name)
+        .Text => if name == "length" { num(letters(v.text).len().to_f64()) } else { Val {} }
+        .List => if name == "length" { num(v.items.len().to_f64()) } else { Val {} }
+        .Span => {
+            let total = whole(v)
+            match name {
+                "weeks" => num(total / DAY / 7.0), "days" => num(total / DAY), "hours" => num(total / 3600.0)
+                "minutes" => num(total / 60.0), "seconds" => num(total), "milliseconds" => num(total * 1000.0)
+                _ => Val {}
+            }
+        }
+        .Day => {
+            let at = civil(v.num)
+            let left = v.num - (v.num / DAY).floor() * DAY
+            match name {
+                "year" => num(at.date.year.to_f64()), "month" => num(at.date.month.to_u64().to_f64()), "day" => num(at.date.day.to_u64().to_f64())
+                "hour" => num((left / 3600.0).floor()), "minute" => num((left / 60.0).floor() - (left / 3600.0).floor() * 60.0)
+                "second" => num(left - (left / 60.0).floor() * 60.0), "millisecond" => num(0.0)
+                _ => Val {}
+            }
+        }
+        _ => Val {}
+    }
+}
+
+priv fn Program.eval(p: Program, ix: vault.index.Index, w: World, mut r: Row, at: u64, depth: u64) -> Val {
+    if depth > DEPTH * 4 { return Val {} }
+    let e = p.nodes[at]
+    match e.op {
+        "true" => return flag(true)
+        "false" => return flag(false)
+        "null" => return Val {}
+        "num" => return num(e.num)
+        "str" => return words(e.arg)
+        "name" => {
+            let n = r.scope.len()
+            for back in 0..n { if r.scope[n - 1 - back].0 == e.arg { return r.scope[n - 1 - back].1.clone() } }
+            if e.arg == "file" { return file(r.id) }
+            if e.arg == "this" { return file(w.this) }
+            return property(r.props, e.arg)
+        }
+        "list" => { let out: Vec<Val> = []; for a in e.args { out.push(p.eval(ix, w, mut r, a, depth + 1)) }; return list(move out) }
+        "get" => {
+            let owner = p.nodes[e.a]
+            if owner.op == "name" {
+                if owner.arg == "note" { return property(r.props, e.arg) }
+                if owner.arg == "formula" {
+                    for f in p.formulas { if f.0 == e.arg { return p.eval(ix, w, mut r, f.1, depth + 1) } }
+                    return Val {}
+                }
+                if owner.arg == "this" {
+                    if e.arg == "file" || w.this == vault.index.NONE { return file(w.this) }
+                    return property(vault.yaml.front(ix.notes[w.this.to_u64()].text), e.arg)
+                }
+            }
+            return field(ix, p.eval(ix, w, mut r, e.a, depth + 1), e.arg)
+        }
+        "at" => {
+            let owner = p.nodes[e.a]
+            let key = p.eval(ix, w, mut r, e.b, depth + 1)
+            if owner.op == "name" && owner.arg == "note" { return property(r.props, key.shown(ix)) }
+            let v = p.eval(ix, w, mut r, e.a, depth + 1)
+            if v.kind is .List && key.kind is .Num && key.num >= 0.0 && key.num < v.items.len().to_f64() { return v.items[key.num.to_u64()].clone() }
+            return Val {}
+        }
+        "&&" => { let a = p.eval(ix, w, mut r, e.a, depth + 1); return if a.truth() { flag(p.eval(ix, w, mut r, e.b, depth + 1).truth()) } else { flag(false) } }
+        "||" => { let a = p.eval(ix, w, mut r, e.a, depth + 1); return if a.truth() { flag(true) } else { flag(p.eval(ix, w, mut r, e.b, depth + 1).truth()) } }
+        "!" => return flag(!p.eval(ix, w, mut r, e.a, depth + 1).truth())
+        "neg" => { let a = p.eval(ix, w, mut r, e.a, depth + 1); return if a.is_number() { num(-a.num) } else { Val {} } }
+        "call" => return p.call(ix, w, mut r, at, depth)
+        "method" => return p.method(ix, w, mut r, at, depth)
+        _ => {}
+    }
+    let a = p.eval(ix, w, mut r, e.a, depth + 1)
+    let b = p.eval(ix, w, mut r, e.b, depth + 1)
+    match e.op {
+        "==" => flag(same(ix, a, b, r.id))
+        "!=" => flag(!same(ix, a, b, r.id))
+        "<" => flag(ordered(a, b) is .Some(.Less))
+        ">" => flag(ordered(a, b) is .Some(.Greater))
+        "<=" => flag(if ordered(a, b) is .Some(o) { !(o is .Greater) } else { false })
+        ">=" => flag(if ordered(a, b) is .Some(o) { !(o is .Less) } else { false })
+        _ => arithmetic(ix, e.op, a, b)
+    }
+}
+
+priv fn arithmetic(ix: vault.index.Index, op: str, a: Val, b: Val) -> Val {
+    if a.is_number() && b.is_number() {
+        return match op {
+            "+" => num(a.num + b.num), "-" => num(a.num - b.num), "*" => num(a.num * b.num)
+            "/" => if b.num == 0.0 { Val {} } else { num(a.num / b.num) }
+            _ => if b.num == 0.0 { Val {} } else { num(a.num - (a.num / b.num).trunc() * b.num) }
+        }
+    }
+    if a.kind is .Day && (op == "+" || op == "-") {
+        if b.kind is .Day && op == "-" { return Val { kind: .Span, num: a.num - b.num } }
+        let s = if b.kind is .Span { b.clone() } else { span_of(b.text) ?? Val {} }
+        if s.kind is .Span { return moved(a, s, if op == "+" { 1.0 } else { -1.0 }) }
+    }
+    if op == "+" && (a.kind is .Text || b.kind is .Text) { return words("${a.shown(ix)}${b.shown(ix)}") }
+    Val {}
+}
+
+priv fn Program.call(p: Program, ix: vault.index.Index, w: World, mut r: Row, at: u64, depth: u64) -> Val {
+    let e = p.nodes[at]
+    let n = e.args.len()
+    if e.arg == "today" { return day((w.now / DAY).floor() * DAY, false) }
+    if e.arg == "now" { return day(w.now, true) }
+    if n == 0 { return Val {} }
+    let a = p.eval(ix, w, mut r, e.args[0], depth + 1)
+    match e.arg {
+        "if" => if a.truth() { if n > 1 { p.eval(ix, w, mut r, e.args[1], depth + 1) } else { Val {} } }
+            else if n > 2 { p.eval(ix, w, mut r, e.args[2], depth + 1) } else { Val {} }
+        "date" => if a.kind is .Day { a } else { day_of(a.text) ?? Val {} }
+        "duration" => if a.kind is .Span { a } else { span_of(a.text) ?? Val {} }
+        "file" => file(note_of(ix, a, r.id))
+        "link" => {
+            let label: str = if n > 1 { p.eval(ix, w, mut r, e.args[1], depth + 1).shown(ix) } else { "" }
+            if a.kind is .File { return Val { kind: .Link, text: vault.path.without_extension(ix.notes[a.id.to_u64()].path), label: if label.is_empty() { a.shown(ix) } else { label } } }
+            let target = if a.kind is .Link { a.text.clone() } else { a.shown(ix) }
+            if vault.path.is_web_url(target) { return Val { kind: .Web, text: target, label } }
+            Val { kind: .Link, text: target, label }
+        }
+        "list" => if a.kind is .List { a } else { list([move a]) }
+        "number" => match a.kind {
+            .Num | .Flag => num(a.num)
+            .Day => num(a.num * 1000.0)
+            .Text => if (try { std.num.parse_f64(a.text.trim())? }).ok() is .Some(x) { num(x) } else { Val {} }
+            _ => Val {}
+        }
+        _ => {
+            if !a.is_number() { return Val {} }
+            let best = a.num
+            for i in 1..n {
+                let b = p.eval(ix, w, mut r, e.args[i], depth + 1)
+                if !b.is_number() { return Val {} }
+                best = if e.arg == "max" { std.f64.max(best, b.num) } else { std.f64.min(best, b.num) }
+            }
+            num(best)
+        }
+    }
+}
+
+priv fn edge(len: u64, v: Val, fallback: f64) -> u64 {
+    let x = if v.kind is .Num { v.num.trunc() } else { fallback }
+    if x < 0.0 { x += len.to_f64() }
+    std.f64.clamp(x, 0.0, len.to_f64()).to_u64()
+}
+
+/// Bounds of a slice over `len` items. A negative index counts from the end.
+priv fn cut(len: u64, from: Val, to: Val) -> (u64, u64) {
+    let a = edge(len, from, 0.0)
+    (a, std.num.max(a, edge(len, to, len.to_f64())))
+}
+
+priv fn letters(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let j = i + 1
+        while j < s.len() && !s.is_char_boundary(j) { j += 1 }
+        out.push(s[i..j].clone())
+        i = j
+    }
+    out
+}
+
+priv fn has_tag(note: vault.index.Note, want: str) -> bool {
+    let low = vault.scan.fold(if want.starts_with("#") { want[1..want.len()].clone() } else { want.clone() })
+    for t in note.tags {
+        let have = vault.scan.fold(t)
+        if have == low || have.starts_with("$low/") { return true }
+    }
+    false
+}
+
+priv fn relative(secs: f64, now: f64) -> str {
+    let gap = secs - now
+    if std.f64.abs(gap) < 60.0 { return "just now" }
+    if gap < 0.0 { "${spelled(-gap)} ago" } else { "in ${spelled(gap)}" }
+}
+
+priv fn type_name(v: Val) -> str {
+    match v.kind {
+        .Null => "null", .Flag => "boolean", .Num => "number", .Text => "string", .Day => "date", .Span => "duration"
+        .List => "list", .Link => "link", .Web => "url", .File => "file"
+    }
+}
+
+priv fn Program.method(p: Program, ix: vault.index.Index, w: World, mut r: Row, at: u64, depth: u64) -> Val {
+    let e = p.nodes[at]
+    let v = p.eval(ix, w, mut r, e.a, depth + 1)
+    let n = e.args.len()
+    // These work their argument out once for each item, with `value` and `index` in reach.
+    if v.kind is .List && n > 0 && (e.arg == "filter" || e.arg == "map" || e.arg == "reduce") {
+        let out: Vec<Val> = []
+        let acc = if e.arg == "reduce" && n > 1 { p.eval(ix, w, mut r, e.args[1], depth + 1) } else { Val {} }
+        let had = r.scope.len()
+        for i in 0..v.items.len() {
+            r.scope.push(("value", v.items[i].clone()))
+            r.scope.push(("index", num(i.to_f64())))
+            r.scope.push(("acc", acc.clone()))
+            let got = p.eval(ix, w, mut r, e.args[0], depth + 1)
+            while r.scope.len() > had { let _ = r.scope.pop() catch { NotFound {} => break } }
+            if e.arg == "map" { out.push(move got) } else if e.arg == "reduce" { acc = move got } else if got.truth() { out.push(v.items[i].clone()) }
+        }
+        return if e.arg == "reduce" { acc } else { list(move out) }
+    }
+    let args: Vec<Val> = []
+    for a in e.args { args.push(p.eval(ix, w, mut r, a, depth + 1)) }
+    while args.len() < 2 { args.push(Val {}) }
+    match e.arg {
+        "isTruthy" => return flag(v.truth())
+        "toString" => return words(v.shown(ix))
+        "isType" => return flag(type_name(v) == args[0].text)
+        "isEmpty" => return flag(v.empty())
+        "contains" => return flag(n > 0 && holds(ix, v, args[0], r.id))
+        "containsAny" => { for i in 0..n { if holds(ix, v, args[i], r.id) { return flag(true) } }; return flag(false) }
+        "containsAll" => { for i in 0..n { if !holds(ix, v, args[i], r.id) { return flag(false) } }; return flag(true) }
+        _ => {}
+    }
+    match v.kind {
+        .Text => match e.arg {
+            "startsWith" => flag(v.text.starts_with(args[0].text))
+            "endsWith" => flag(v.text.ends_with(args[0].text))
+            "lower" => words(std.text.lower(v.text))
+            "upper" => words(std.text.upper(v.text))
+            "trim" => words(v.text.trim())
+            "replace" => if args[0].text.is_empty() { v } else { words(v.text.replace(args[0].text, args[1].shown(ix))) }
+            "repeat" => if args[0].kind is .Num && args[0].num >= 0.0 && args[0].num * v.text.len().to_f64() < 65536.0 { words(v.text.repeat(args[0].num.to_u64())) } else { Val {} }
+            "reverse" => { let out = ""; let all = letters(v.text); for i in 0..all.len() { out.push(all[all.len() - 1 - i]) }; words(out) }
+            "slice" => { let out = ""; let all = letters(v.text); let (a, z) = cut(all.len(), args[0], args[1]); for i in a..z { out.push(all[i]) }; words(out) }
+            "split" => { let out: Vec<Val> = []; if args[0].text.is_empty() { for c in letters(v.text) { out.push(words(c)) } } else { for part in v.text.split(args[0].text) { out.push(words(part)) } }; list(move out) }
+            "title" => {
+                let out = ""
+                let start = true
+                for c in letters(v.text) { out.push(if start { std.text.upper(c) } else { c.clone() }); start = c == " " }
+                words(out)
+            }
+            _ => Val {}
+        }
+        .Num => match e.arg {
+            "abs" => num(std.f64.abs(v.num)), "ceil" => num(v.num.ceil()), "floor" => num(v.num.floor())
+            "round" => { let k = std.f64.pow(10.0, std.f64.clamp(args[0].num.trunc(), 0.0, 12.0)); num((v.num * k + 0.5).floor() / k) }
+            "toFixed" => words(std.text.fmt_f64_fixed(v.num, std.f64.clamp(args[0].num, 0.0, 12.0).to_u64()))
+            _ => Val {}
+        }
+        .Day => match e.arg {
+            "date" => day((v.num / DAY).floor() * DAY, false)
+            "time" => words(vault.daily.stamp("HH:mm:ss", civil(v.num)) ?? "")
+            "format" => words(vault.daily.stamp(args[0].text, civil(v.num)) ?? "")
+            "relative" => words(relative(v.num, w.now))
+            _ => Val {}
+        }
+        .List => match e.arg {
+            "join" => { let all: Vec<str> = []; for item in v.items { all.push(item.shown(ix)) }; words(std.text.join(all, args[0].text)) }
+            "flat" => { let out: Vec<Val> = []; for item in v.items { if item.kind is .List { for x in item.items { out.push(x.clone()) } } else { out.push(item.clone()) } }; list(move out) }
+            "reverse" => { let out: Vec<Val> = []; for i in 0..v.items.len() { out.push(v.items[v.items.len() - 1 - i].clone()) }; list(move out) }
+            "slice" => { let out: Vec<Val> = []; let (a, z) = cut(v.items.len(), args[0], args[1]); for i in a..z { out.push(v.items[i].clone()) }; list(move out) }
+            "sort" => { let out = v.items.clone(); out.sort_by { a, b => rank(ix, a, b) }; list(move out) }
+            "unique" => {
+                let out: Vec<Val> = []
+                for item in v.items { let seen = false; for x in out { if same(ix, x, item, r.id) { seen = true; break } }; if !seen { out.push(item.clone()) } }
+                list(move out)
+            }
+            "mean" | "sum" | "median" => total(ix, v.items, if e.arg == "mean" { "Average" } else if e.arg == "sum" { "Sum" } else { "Median" })
+            _ => Val {}
+        }
+        .File | .Link => {
+            let id = note_of(ix, v, r.id)
+            match e.arg {
+                "asFile" => return file(id)
+                "linksTo" => return flag(id != vault.index.NONE && id == note_of(ix, args[0], r.id))
+                "asLink" => return Val { kind: .Link, text: v.shown(ix), label: args[0].shown(ix), id }
+                _ => {}
+            }
+            if id == vault.index.NONE { return Val {} }
+            let note = ix.notes[id.to_u64()]
+            match e.arg {
+                "hasTag" => { for i in 0..n { if has_tag(note, args[i].text) { return flag(true) } }; flag(false) }
+                "hasLink" => {
+                    let to = note_of(ix, args[0], id)
+                    if to != vault.index.NONE { return flag(note.to.contains(to)) }
+                    flag(!args[0].text.is_empty() && note.keys.contains(vault.index.link_key(args[0].text)))
+                }
+                "hasProperty" => flag((if id == r.id { r.props.keys.clone() } else { vault.yaml.front(note.text).keys }).contains(args[0].text))
+                "inFolder" => {
+                    let want: str = args[0].text.clone()
+                    while want.ends_with("/") { want = want[0..want.len() - 1].clone() }
+                    flag(want.is_empty() || std.text.lower(note.path).starts_with("${std.text.lower(want)}/"))
+                }
+                _ => Val {}
+            }
+        }
+        _ => Val {}
+    }
+}
+
+/// One of the summaries every base offers.
+priv fn total(ix: vault.index.Index, all: Vec<Val>, name: str) -> Val {
+    let nums: Vec<f64> = []
+    let days: Vec<f64> = []
+    let clock = false
+    let filled: u64 = 0
+    let yes: u64 = 0
+    let no: u64 = 0
+    for v in all {
+        if !v.empty() { filled += 1 }
+        match v.kind {
+            .Num => nums.push(v.num)
+            .Day => { days.push(v.num); if v.clock { clock = true } }
+            .Flag => if v.num != 0.0 { yes += 1 } else { no += 1 }
+            _ => {}
+        }
+    }
+    nums.sort_by { a, b => by(a, b) }
+    days.sort_by { a, b => by(a, b) }
+    match name {
+        "Checked" => return num(yes.to_f64())
+        "Unchecked" => return num(no.to_f64())
+        "Filled" => return num(filled.to_f64())
+        "Empty" => return num((all.len() - filled).to_f64())
+        "Unique" => {
+            let seen: std.Set<str> = std.Set.new()
+            for v in all { if !v.empty() { seen.insert(v.shown(ix)) } }
+            return num(seen.len().to_f64())
+        }
+        "Earliest" => return if days.is_empty() { Val {} } else { day(days[0], clock) }
+        "Latest" => return if days.is_empty() { Val {} } else { day(days[days.len() - 1], clock) }
+        "Range" => if nums.is_empty() && !days.is_empty() { return Val { kind: .Span, num: days[days.len() - 1] - days[0] } }
+        _ => {}
+    }
+    let n = nums.len()
+    if n == 0 { return Val {} }
+    let sum: f64 = 0.0
+    for x in nums { sum += x }
+    let mean = sum / n.to_f64()
+    match name {
+        "Average" => num(mean)
+        "Sum" => num(sum)
+        "Min" => num(nums[0])
+        "Max" => num(nums[n - 1])
+        "Range" => num(nums[n - 1] - nums[0])
+        "Median" => num(if n % 2 == 1 { nums[n / 2] } else { (nums[n / 2 - 1] + nums[n / 2]) / 2.0 })
+        "Stddev" => { let gap: f64 = 0.0; for x in nums { gap += (x - mean) * (x - mean) }; num(std.f64.sqrt(gap / n.to_f64())) }
+        _ => Val {}
+    }
+}
+
+priv const TOTALS: [str; 14] = ["Average", "Min", "Max", "Sum", "Range", "Median", "Stddev", "Earliest", "Latest", "Checked", "Unchecked", "Empty", "Filled", "Unique"]
+
+// Views.
+
+/// What a cell shows, and where it leads: a note by its path, or a page of the web.
+pub struct Cell { pub text: str = "", pub path: str = "", pub web: str = "", pub check: Option<bool> = .None }
+pub struct Group { pub title: str = "", pub rows: Vec<Vec<Cell>> = [], pub notes: Vec<u32> = [] }
+
+pub struct Shown {
+    /// Why there are no rows, when the base could not be read.
+    pub error: str = ""
+    /// The views of the base and the one drawn.
+    pub names: Vec<str> = []
+    pub at: u64 = 0
+    pub kind: str = "table"
+    pub headings: Vec<str> = []
+    pub groups: Vec<Group> = []
+    /// One text for each column, or nothing when the view has no summaries.
+    pub totals: Vec<str> = []
+    /// Notes the view has, shown or not.
+    pub count: u64 = 0
+    pub shown: u64 = 0
+}
+
+priv struct Line { id: u32, cells: Vec<Val>, keys: Vec<Val>, group: Val }
+
+priv fn heading(root: vault.yaml.Node, name: str) -> str {
+    let all = root.get("properties") ?? vault.yaml.Node {}
+    for want in [name.clone(), if name.starts_with("note.") { name[5..name.len()].clone() } else { "note.$name" }] {
+        if all.get(want) is .Some(p) && !p.word("displayName").is_empty() { return p.word("displayName") }
+    }
+    match name {
+        "file.name" | "file.basename" | "file.file" => "Name", "file.path" => "Path", "file.folder" => "Folder", "file.ext" => "Extension"
+        "file.size" => "Size", "file.mtime" => "Modified", "file.ctime" => "Created", "file.tags" => "Tags"
+        "file.links" => "Links", "file.backlinks" => "Backlinks"
+        _ => if name.starts_with("formula.") { name[8..name.len()].clone() } else if name.starts_with("note.") { name[5..name.len()].clone() } else { name.clone() }
+    }
+}
+
+priv fn cell(ix: vault.index.Index, name: str, v: Val, id: u32) -> Cell {
+    let note = ix.notes[id.to_u64()]
+    if name == "file.name" || name == "file.basename" || name == "file.file" { return Cell { text: note.name.clone(), path: note.path.clone() } }
+    if v.kind is .Flag { return Cell { check: .Some(v.num != 0.0) } }
+    let out = Cell { text: v.shown(ix).replace("\n", " ") }
+    if v.kind is .Web { out.web = v.text.clone() }
+    if v.kind is .File || v.kind is .Link {
+        let to = note_of(ix, v, id)
+        if to != vault.index.NONE { out.path = ix.notes[to.to_u64()].path.clone() }
+    }
+    // A list with one link leads where the link does.
+    if v.kind is .List && v.items.len() == 1 { return cell(ix, name, v.items[0], id) }
+    out
+}
+
+priv fn failed(why: str) -> Shown { Shown { error: "This base cannot be shown: $why" } }
+
+/// Draws view `at` of the base written in `source`, or the one called `named`. `this` is the
+/// note the base sits in and `now` the seconds of the clock on the wall.
+pub fn run(ix: vault.index.Index, source: str, now: f64, this: u32 = vault.index.NONE, at: u64 = 0, named: str = "", skipped: u64 = 0) -> Shown {
+    let root = vault.yaml.parse(source) ?? return failed("its YAML has a shape BloodVault does not read")
+    if skipped != 0 { return failed("$skipped files of the vault could not be read") }
+    let views: Vec<vault.yaml.Node> = if root.get("views") is .Some(v) { v.items } else { [] }
+    if views.is_empty() { views.push(vault.yaml.Node { kind: .Map }) }
+    let out = Shown { at: std.num.min(at, views.len() - 1) }
+    for i in 0..views.len() {
+        let name = views[i].word("name")
+        if !named.is_empty() && name == named { out.at = i }
+        out.names.push(if name.is_empty() { "View ${i + 1}" } else { name })
+    }
+    let view = views[out.at].clone()
+    let kind = view.word("type")
+    if !kind.is_empty() { out.kind = kind }
+    if !listed(KINDS, out.kind) { out.error = "The ${out.kind} view is not drawn here"; return out }
+
+    let p = Program {}
+    let formulas = root.get("formulas") ?? vault.yaml.Node {}
+    for i in 0..formulas.keys.len() {
+        let body = p.read(formulas.items[i].text) ?? return failed("BloodVault does not read ${p.why} in formula ${formulas.keys[i]}")
+        p.formulas.push((formulas.keys[i].clone(), body))
+    }
+    let wide = p.filter(root.get("filters") ?? vault.yaml.Node {}, 0) ?? return failed("BloodVault does not read ${p.why} in its filters")
+    let own = p.filter(view.get("filters") ?? vault.yaml.Node {}, 0) ?? return failed("BloodVault does not read ${p.why} in the filters of ${out.names[out.at]}")
+
+    let order: Vec<str> = []
+    if view.get("order") is .Some(all) { for n in all.items { order.push(n.text.clone()) } }
+    if order.is_empty() { order.push("file.name") }
+    let columns: Vec<u64> = []
+    for name in order { columns.push(p.property(name)); out.headings.push(heading(root, name)) }
+    let sorts: Vec<(u64, bool)> = []
+    if view.get("sort") is .Some(all) {
+        for s in all.items { sorts.push((p.property(s.word("property")), std.text.eq_ignore_ascii_case(s.word("direction"), "desc"))) }
+    }
+    let group: Option<(u64, bool)> = .None
+    if view.get("groupBy") is .Some(g) {
+        let name = if g.kind is .Map { g.word("property") } else { g.text.clone() }
+        if !name.is_empty() { group = .Some((p.property(name), std.text.eq_ignore_ascii_case(g.word("direction"), "desc"))) }
+    }
+    let customs = root.get("summaries") ?? vault.yaml.Node {}
+    let sums: Vec<(u64, str, u64)> = []
+    if view.get("summaries") is .Some(all) {
+        for i in 0..all.keys.len() {
+            let column: Option<u64> = .None
+            for k in 0..order.len() { if order[k] == all.keys[i] || "note.${order[k]}" == all.keys[i] || order[k] == "note.${all.keys[i]}" { column = .Some(k) } }
+            let k = column ?? continue
+            let name: str = all.items[i].text.clone()
+            if customs.get(name) is .Some(body) {
+                let body_at = p.read(body.text) ?? return failed("BloodVault does not read ${p.why} in summary $name")
+                sums.push((k, name, body_at))
+            } else if listed(TOTALS, name) { sums.push((k, name, 0)) } else { return failed("there is no summary $name") }
+        }
+    }
+    if p.unknown() is .Some(what) { return failed("there is no $what") }
+
+    let w = World { now, this }
+    let lines: Vec<Line> = []
+    for i in 0..ix.len() {
+        let id = i.to_u32()
+        let r = Row { id, props: vault.yaml.front(ix.notes[i].text) }
+        if !p.eval(ix, w, mut r, wide, 0).truth() || !p.eval(ix, w, mut r, own, 0).truth() { continue }
+        let line = Line { id, cells: [], keys: [], group: Val {} }
+        for c in columns { line.cells.push(p.eval(ix, w, mut r, c, 0)) }
+        for s in sorts { line.keys.push(p.eval(ix, w, mut r, s.0, 0)) }
+        if group is .Some(g) { line.group = p.eval(ix, w, mut r, g.0, 0) }
+        lines.push(move line)
+    }
+    lines.sort_by { a, b =>
+        let by = std.Ordering.Equal
+        for k in 0..sorts.len() {
+            // Notes without the property go last whichever way the rest are sorted.
+            if a.keys[k].empty() || b.keys[k].empty() {
+                by = if a.keys[k].empty() == b.keys[k].empty() { .Equal } else if a.keys[k].empty() { .Greater } else { .Less }
+            } else { by = if sorts[k].1 { rank(ix, b.keys[k], a.keys[k]) } else { rank(ix, a.keys[k], b.keys[k]) } }
+            if !(by is .Equal) { break }
+        }
+        if by is .Equal { a.id.cmp(b.id) } else { by }
+    }
+    let limit = if (try { std.num.parse_u64(view.word("limit"))? }).ok() is .Some(n) && n > 0 { n } else { std.u64.MAX }
+    while lines.len() > limit { let _ = lines.pop() catch { NotFound {} => break } }
+    out.count = lines.len()
+
+    if !sums.is_empty() {
+        for _ in order { out.totals.push("") }
+        for (k, name, body) in sums {
+            let all: Vec<Val> = []
+            for l in lines { all.push(l.cells[k].clone()) }
+            let got = if body == 0 { total(ix, all, name) } else {
+                let r = Row { id: if this == vault.index.NONE { 0 } else { this }, props: vault.yaml.Node {}, scope: [("values", list(move all))] }
+                if ix.len() == 0 { Val {} } else { p.eval(ix, w, mut r, body, 0) }
+            }
+            let text = if got.kind is .Num { number_text((got.num * 100.0).round() / 100.0) } else { got.shown(ix) }
+            if !text.is_empty() { out.totals[k] = "$name $text" }
+        }
+    }
+
+    let titles: Vec<Val> = []
+    for l in lines {
+        let k: u64 = 0
+        while k < titles.len() && !same(ix, titles[k], l.group, l.id) { k += 1 }
+        if k == titles.len() {
+            titles.push(l.group.clone())
+            let title = l.group.shown(ix)
+            out.groups.push(Group { title: if group is .None { "" } else if title.is_empty() { "No value" } else { title } })
+        }
+        if out.shown >= ROWS_SHOWN { continue }
+        out.shown += 1
+        let cells: Vec<Cell> = []
+        for c in 0..order.len() { cells.push(cell(ix, order[c], l.cells[c], l.id)) }
+        out.groups[k].rows.push(move cells)
+        out.groups[k].notes.push(l.id)
+    }
+    if group is .Some(g) { out.groups = arranged(ix, titles, out.groups, g.1, view.get("groupOrder")) }
+    out
+}
+
+/// Groups in the order the view asks for: by their value, or as `groupOrder` lists them.
+priv fn arranged(ix: vault.index.Index, titles: Vec<Val>, groups: Vec<Group>, down: bool, manual: Option<vault.yaml.Node>) -> Vec<Group> {
+    let order: Vec<u64> = []
+    if manual is .Some(names) && names.kind is .List {
+        for n in names.items {
+            let want = typed(n)
+            for k in 0..titles.len() { if same(ix, titles[k], want, vault.index.NONE) { order.push(k) } }
+        }
+    } else {
+        for k in 0..titles.len() { order.push(k) }
+        order.sort_by { a, b =>
+            if titles[a].empty() || titles[b].empty() { if titles[a].empty() { .Greater } else { .Less } }
+            else if down { rank(ix, titles[b], titles[a]) } else { rank(ix, titles[a], titles[b]) }
+        }
+    }
+    let out: Vec<Group> = []
+    for k in order { if !groups[k].rows.is_empty() { out.push(groups[k].clone()) } }
+    out
+}
