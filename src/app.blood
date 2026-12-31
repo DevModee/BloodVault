@@ -132,6 +132,11 @@ pub enum Msg {
     FindNext { back: bool }
     NewNote
     FolderEdit { path: str }
+    TagEdit { tag: str }
+    TagName { text: str }
+    TagOk
+    /// Turn a mention of the panel into a link.
+    LinkMention { at: u64 }
     FolderName { text: str }
     FolderOk
     FolderTrash
@@ -212,6 +217,9 @@ pub enum Job {
     Refresh
     Trash { path: str }
     FolderChange { old: str, name: str, remove: bool }
+    TagChange { old: str, name: str }
+    /// Link the words `text` on `line` of `path` to the note `to`, if they are still there.
+    LinkMention { path: str, line: u32, text: str, to: str }
     /// Flip the box on `line` of `path`, if it still says `text`.
     Tick { path: str, line: u32, text: str, done: bool }
     Url { url: str }
@@ -248,6 +256,7 @@ pub enum Dialog {
     Delete { path: str }
     Folder { old: str, name: str, error: str }
     RemoveFolder { path: str }
+    Tag { old: str, name: str, error: str }
     Name { from: Option<str>, text: str, error: str }
 }
 
@@ -338,6 +347,9 @@ pub enum Node {
 
 pub struct Back { pub path: str, pub name: str, pub line: u32, pub text: str }
 
+/// A line that names the note in front without a link, and the words that name it.
+pub struct Loose { pub at: Back, pub words: str }
+
 pub struct State {
     pub w: f32 = 1280.0
     pub h: f32 = 800.0
@@ -364,6 +376,7 @@ pub struct State {
     pub tree: Vec<Node> = []
     pub tree_y: f32 = 0.0
     pub backs: Vec<Back> = []
+    pub loose: Vec<Loose> = []
     pub backs_y: f32 = 0.0
     pub query_rows: Option<vault.dql.Results> = .None
     pub palette: Option<str> = .None
@@ -1442,7 +1455,7 @@ priv fn State.scroll(mut s: State, area: Area, by: f32) {
     match area {
         .Tree => s.tree_y = clamp(s.tree_y + by, s.tree_len().to_f32() * TREE_H + 12.0 - s.tree_view_h())
         .Chat => s.chat.active.y = clamp(s.chat.active.y + by, s.chat.active.height() - s.chat_h())
-        .Backs => s.backs_y = clamp(s.backs_y + by, s.backs.len().to_f32() * BACK_H + 12.0 - s.backs_view_h())
+        .Backs => s.backs_y = clamp(s.backs_y + by, s.back_rows().to_f32() * BACK_H + 12.0 - s.backs_view_h())
         .Tasks => {
             let view = s.tasks_view_h()
             let open = std.mem.replace(mut s.tasks, .None)
@@ -1473,6 +1486,9 @@ pub fn State.tags_h(s: State) -> f32 {
     let n = s.note_tags().len()
     if n == 0 { 84.0 } else { 52.0 + std.num.min(n, 6).to_f32() * 32.0 }
 }
+
+/// Rows of the backlinks panel: the links, then a heading and the mentions without one.
+pub fn State.back_rows(s: State) -> u64 { s.backs.len() + if s.loose.is_empty() { 0 } else { s.loose.len() + 1 } }
 
 pub fn State.backs_view_h(s: State) -> f32 { std.num.max(s.h - TABS_H - s.foot_h() - INFO_HEAD_H - s.tags_h(), 60.0) }
 
@@ -1747,6 +1763,20 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.dialog = .Folder { old: path.clone(), name: path, error: "" }
             cmds.focus(name_id())
         }
+        .TagEdit(tag) => if !s.root.is_empty() && s.dialog is .None {
+            s.palette = .None
+            s.dialog = .Tag { old: tag.clone(), name: tag, error: "" }
+            cmds.focus(name_id())
+        }
+        .TagName(text) => if s.dialog is .Tag { old, name: _, error: _ } { s.dialog = .Tag { old: old.clone(), name: text, error: "" } }
+        .TagOk => if s.dialog is .Tag { old, name, error: _ } {
+            if vault.tags.name_from(name) is .Some(to) {
+                if to == old { s.dialog = .None } else { s.jobs.push(.TagChange { old: old.clone(), name: to }) }
+            } else { s.dialog = .Tag { old: old.clone(), name: name.clone(), error: "A tag has letters, digits, -, _ and /, and at least one letter" } }
+        }
+        .LinkMention(at) => if at < s.loose.len() {
+            s.jobs.push(.LinkMention { path: s.loose[at].at.path.clone(), line: s.loose[at].at.line, text: s.loose[at].words.clone(), to: s.active_path() })
+        }
         .FolderName(text) => if s.dialog is .Folder { old, name: _, error: _ } {
             s.dialog = .Folder { old: old.clone(), name: text, error: "" }
         }
@@ -1866,7 +1896,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
     let (total, view): (f32, f32) = match area {
         .Tree => (s.tree_len().to_f32() * TREE_H, s.tree_view_h())
         .Chat => (s.chat.active.height(), s.chat_h())
-        .Backs => (s.backs.len().to_f32() * BACK_H, s.backs_view_h())
+        .Backs => (s.back_rows().to_f32() * BACK_H, s.backs_view_h())
         .Tasks => (if s.tasks is .Some(b) { b.rows.len().to_f32() * TASK_H } else { return }, s.tasks_view_h())
         .Edit => if s.tabs.is_empty() { return } else { (s.tabs[s.active].edit_h(), s.panes().h) }
         .Read => if s.tabs.is_empty() { return } else { (s.tabs[s.active].read_h(), s.panes().h) }
@@ -1934,6 +1964,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("save", "Save now", "Ctrl+S"))
         out.push(("close", "Close this tab", "Ctrl+W"))
     }
+    if !s.ix.tags.is_empty() { out.push(("retag", "Rename a tag across the vault", "")) }
     if !s.closed.is_empty() { out.push(("reopen", "Reopen the closed tab", "Ctrl+Shift+T")) }
     out.push(("theme", if s.light { "Use the dark theme" } else { "Use the light theme" }, ""))
     out.push(("scripts", if s.extra.run { "Stop the DataviewJS scripts of this vault" } else { "Allow the DataviewJS scripts of this vault" }, ""))
@@ -2044,6 +2075,13 @@ priv fn State.act(mut s: State, at: u64) -> Option<Msg> {
         s.submenu("Outline", move rows)
         return .None
     }
+    if id.is_empty() && command == "retag" {
+        let rows: Vec<Action> = []
+        for t in s.ix.tags { rows.push(Action { title: "#${t.name}", command: "retag/${t.name}", plugin: "", hint: if t.count == 1 { "1 note" } else { "${t.count} notes" } }) }
+        s.submenu("Rename a tag", move rows)
+        return .None
+    }
+    if id.is_empty() && command.starts_with("retag/") { return .Some(.TagEdit(command[6..command.len()].clone())) }
     if id.is_empty() && command.starts_with("jump/") && !s.tabs.is_empty() {
         let at = std.num.parse_u64(command[5..command.len()]) ?? 0
         if at <= s.tabs[s.active].buf.text.len() {
@@ -2395,7 +2433,35 @@ priv fn State.rebuild_backs(mut s: State) {
             s.backs.push(Back { path: s.ix.notes[i].path.clone(), name: s.ix.notes[i].name.clone(), line: b.line, text: vault.search.from_near(line, at) })
         }
     }
+    s.rebuild_loose(path)
     s.backs_key = Listed { ix: s.ix_rev, name: move path }
+}
+
+/// Mentions shown at once. A name that is also a common word would fill the panel.
+priv const LOOSE_SHOWN: u64 = 50
+
+/// Lists the lines that name the note without linking to it.
+priv fn State.rebuild_loose(mut s: State, path: str) {
+    s.loose.clear()
+    let id = s.ix.find_path(path) ?? return
+    let names = vault.mentions.names_of(s.ix.notes[id.to_u64()])
+    if names.is_empty() { return }
+    for i in 0..s.ix.notes.len() {
+        if i == id.to_u64() { continue }
+        let here = false
+        for name in names { if s.ix.notes[i].text_fold.contains(name) { here = true; break } }
+        if !here { continue }
+        let text = s.ix.notes[i].text
+        let last: Option<u32> = .None
+        for m in vault.mentions.find(text, names, LOOSE_SHOWN) {
+            if last == .Some(m.line) { continue }
+            if s.loose.len() >= LOOSE_SHOWN { return }
+            last = .Some(m.line)
+            let line = vault.index.line_at(text, m.line)
+            let start = (std.text.rfind(text[0..m.start], "\n") ?? 0) + if m.line == 0 { 0 } else { 1 }
+            s.loose.push(Loose { words: text[m.start..m.end].clone(), at: Back { path: s.ix.notes[i].path.clone(), name: s.ix.notes[i].name.clone(), line: m.line, text: vault.search.from_near(line, std.num.min(m.start - start, line.len())) } })
+        }
+    }
 }
 
 /// Brings every derived view up to date with the text, the index and the window size. Returns

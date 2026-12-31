@@ -157,3 +157,68 @@ test "scripts of notes run once allowed, and their boxes tick the note they come
         assert !s.extra.run
     }
 }
+
+test "a tag is renamed in every note, and nothing changes when it cannot be" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "---\r\ntags: [work, home]\r\n---\r\nText #work/deep\r\n`#work`\r\n")?
+        put(root, "B.md", "#Work and #worker\n")?
+        put(root, "C.md", "Nothing\n")?
+        let s = start(root)?
+        send(mut s, .Open { path: "B.md", fresh: false, line: .None })
+        send(mut s, .Filter("work"))
+        send(mut s, .TagEdit("work"))
+        send(mut s, .TagName("two words"))
+        send(mut s, .TagOk)
+        assert s.dialog is .Tag
+        // An unsaved note stops it before anything is written.
+        s.tabs[s.active].buf.place(0, false)
+        send(mut s, .SetMode(.Split))
+        send(mut s, .Edit(.Insert("x ")))
+        send(mut s, .TagName("#job"))
+        send(mut s, .TagOk)
+        assert s.dialog is .Tag && get(root, "A.md")?.contains("#work/deep")
+        send(mut s, .Escape)
+        send(mut s, .Save)
+        send(mut s, .TagEdit("work"))
+        send(mut s, .TagName("#job"))
+        send(mut s, .TagOk)
+        assert s.dialog is .None && s.filter == .Some("job")
+        assert get(root, "A.md")? == "---\r\ntags: [job, home]\r\n---\r\nText #job/deep\r\n`#work`\r\n"
+        assert get(root, "B.md")? == "x #job and #worker\n"
+        assert s.tabs[s.active].buf.text == "x #job and #worker\n" && !s.tabs[s.active].dirty
+        assert get(root, "C.md")? == "Nothing\n"
+    }
+}
+
+test "mentions without a link are listed and linked where they are" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Dune.md", "---\naliases: The Desert Book\n---\nDune is this note\n")?
+        put(root, "A.md", "First line\r\nI read dune, then dune again\r\nand [[Dune]]\r\n")?
+        put(root, "B.md", "| the desert book | 5 |\n")?
+        let s = start(root)?
+        send(mut s, .Open { path: "Dune.md", fresh: false, line: .None })
+        assert s.backs.len() == 1 && s.loose.len() == 2 && s.back_rows() == 4
+        assert s.loose[0].at.path == "A.md" && s.loose[0].at.line == 1 && s.loose[0].words == "dune"
+        send(mut s, .LinkMention(0))
+        assert get(root, "A.md")? == "First line\r\nI read [[Dune|dune]], then dune again\r\nand [[Dune]]\r\n"
+        assert s.backs.len() == 2 && s.loose.len() == 2
+        send(mut s, .LinkMention(1))
+        assert get(root, "B.md")? == "| [[Dune\\|the desert book]] | 5 |\n"
+        // The note changed after it was listed, so nothing is written over it.
+        put(root, "A.md", "dune\nMoved\n")?
+        send(mut s, .LinkMention(0))
+        assert get(root, "A.md")? == "dune\nMoved\n"
+        assert s.loose.len() == 1 && s.loose[0].at.line == 0
+        send(mut s, .Open { path: "A.md", fresh: true, line: .None })
+        send(mut s, .Open { path: "Dune.md", fresh: false, line: .None })
+        send(mut s, .LinkMention(0))
+        assert get(root, "A.md")? == "[[Dune|dune]]\nMoved\n"
+        assert s.loose.is_empty() && s.back_rows() == s.backs.len()
+    }
+}

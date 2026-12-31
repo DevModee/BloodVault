@@ -491,6 +491,8 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
             .Failed(why) => s.name_error(why)
             .Conflict => {}
         }
+        .TagChange { old, name } => rename_tag(mut s, old, name)
+        .LinkMention { path, line, text, to } => link_mention(mut s, path, line, text, to)
         .FolderChange { old, name, remove } => folder_change(mut s, old, name, remove)
         .Rename { from, to } => rename(mut s, from, to)
         .Reload(path) => {
@@ -998,6 +1000,77 @@ priv fn tick(mut s: vault.app.State, path: str, line: u32, expect: str, done: bo
         learn(mut s, path, d.text)
         s.say("That task has changed. The list is up to date now", true)
     }
+}
+
+/// The mention on `line` that still reads `words`, as the text to put there and its place.
+priv fn mention_in(s: vault.app.State, text: str, path: str, line: u32, words: str, to: str) -> Option<(u64, u64, str)> {
+    let id = s.ix.find_path(to)?
+    let from = s.ix.find_path(path)?
+    for m in vault.mentions.find(text, vault.mentions.names_of(s.ix.notes[id.to_u64()]), 1000) {
+        if m.line != line || text[m.start..m.end] != words { continue }
+        let row: str = vault.index.line_at(text, line)
+        return .Some((m.start, m.end, vault.mentions.link(s.ix, id, from, words, row.trim().starts_with("|"))))
+    }
+    .None
+}
+
+priv fn link_mention(mut s: vault.app.State, path: str, line: u32, words: str, to: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth } {
+    if s.tab_of(path) is .Some(i) {
+        if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
+        if mention_in(s, s.tabs[i].buf.text, path, line, words, to) is .Some((from, end, link)) {
+            s.tabs[i].buf.seal()
+            s.tabs[i].buf.replace(from, end, link)
+            s.tabs[i].buf.seal()
+            s.tabs[i].touch()
+            let _ = save(mut s, path, false, true)
+        } else { s.say("That line has changed. Open the note to see it", true) }
+        return
+    }
+    let d = vault.disk.open(s.root, path) catch {
+        std.sys.IoError { kind, path: _ } => { s.say("${vault.path.stem(path)} could not be read: $kind", true); return }
+    }
+    if mention_in(s, d.text, path, line, words, to) is .Some((from, end, link)) {
+        let text = "${d.text[0..from]}$link${d.text[end..d.text.len()]}"
+        let next = vault.disk.Doc { text: text.clone(), crlf: d.crlf, bom: d.bom, read_only: d.read_only, stamp: d.stamp }
+        match vault.disk.save(s.root, path, next) {
+            .Done(_) => { learn(mut s, path, text); s.say("Linked in ${vault.path.stem(path)}") }
+            .Conflict => s.say("${vault.path.stem(path)} changed on disk. Try again", true)
+            .Failed(why) => s.say("Not saved: $why", true)
+        }
+    } else {
+        learn(mut s, path, d.text)
+        s.say("That line has changed. The list is up to date now", true)
+    }
+}
+
+/// Every note is read and worked out before the first one is written, so a note that cannot
+/// change stops the rename while nothing has moved.
+priv fn rename_tag(mut s: vault.app.State, old: str, name: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth, std.tasks.Tasks } {
+    let edits: Vec<Pending> = []
+    let why = ""
+    if s.dirty_tabs() > 0 { why = "Save your changes before renaming a tag" }
+    for note in s.ix.notes {
+        if !why.is_empty() { break }
+        let d = vault.disk.open(s.root, note.path) catch { std.sys.IoError { .. } => { why = "Cannot read ${note.path}"; break } }
+        let (text, count) = vault.tags.rename(d.text, old, name)
+        if count == 0 { continue }
+        if d.read_only { why = "${note.path} is not UTF-8 text, so it cannot change"; break }
+        d.text = move text
+        if vault.disk.too_large(d) { why = "${note.path} would be longer than 8 MiB"; break }
+        edits.push(Pending { path: note.path.clone(), doc: move d, count })
+    }
+    if why.is_empty() && edits.is_empty() { why = "No note has #$old in its text" }
+    if !why.is_empty() { s.dialog = .Tag { old: old.clone(), name: name.clone(), error: why }; return }
+    s.dialog = .None
+    let failed: Vec<str> = []
+    for e in edits { if vault.disk.save(s.root, e.path, e.doc, false, true) is .Done(_) {} else { failed.push(e.path.clone()) } }
+    let done = edits.len() - failed.len()
+    if s.filter is .Some(tag) { if vault.tags.moved(tag, old, name) is .Some(next) { s.filter = .Some(next) } }
+    let got = vault.disk.load(s.root) catch { std.sys.IoError { .. } => { s.say("Renamed. Press F5 to reload", true); return } }
+    s.loaded(s.root.clone(), got)
+    follow_disk(mut s)
+    if !failed.is_empty() { s.say("#$name is in $done notes, but ${std.text.join(failed, ", ")} could not be saved", true) }
+    else { s.say("#$old is now #$name in ${if done == 1 { "1 note" } else { "$done notes" }}") }
 }
 
 /// Collect original stamps before moving anything. A concurrent edit must

@@ -691,3 +691,26 @@ test "the first line of a code block is drawn next to its copy button" {
         }
     }
 }
+
+test "a mention opens from its row and is linked from its button" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        put(tmp.path(), "Lone.md", "One zeta here\n")?
+        let d = open(tmp.path())?
+        let cmds = ui.Cmds<vault.app.Msg>.new()
+        vault.app.update(mut d.s, .Open { path: "Zeta.md", fresh: false, line: .None }, mut cmds)
+        settle(mut d)
+        assert d.s.backs.is_empty() && d.s.loose.len() == 1
+        let left = 1280.0 - vault.app.INFO_W
+        let row = vault.app.TABS_H + vault.app.INFO_HEAD_H + vault.app.BACK_H
+        click(mut d, left + 40.0, row + 40.0)
+        assert d.s.active_path() == "Lone.md"
+        vault.app.update(mut d.s, .Open { path: "Zeta.md", fresh: false, line: .None }, mut cmds)
+        settle(mut d)
+        click(mut d, 1280.0 - 14.0 - 22.0, row + 16.0)
+        assert d.s.active_path() == "Zeta.md"
+        assert vault.disk.text(tmp.path(), "Lone.md", 100) == "One [[Zeta|zeta]] here\n"
+        assert d.s.backs.len() == 1 && d.s.loose.is_empty()
+    }
+}

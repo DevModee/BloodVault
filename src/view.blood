@@ -389,6 +389,12 @@ priv fn tag_row(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, i: 
         put(mut v, count, w - 12.0 - cw, 14.0, cw, 12.0, 0, th.muted)
     }
     v.on_click(.Filter(s.ix.tags[i].name.clone()))
+    let name = s.ix.tags[i].name.clone()
+    v.on_input { move e => match e.kind {
+        .Down { button: .Right, clicks: _ } => .Send(.TagEdit(name.clone()))
+        .Wheel { dx: _, dy, precise: _ } => .Send(.Scroll { area: .Tree, by: dy })
+        _ => .Pass
+    } }
 }
 
 priv const BRANCH_COLORS: [u32; 9] = [
@@ -1719,7 +1725,8 @@ priv fn info(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             let cw = v.measure_text(count, ui.Font.sized(12.5, 0))
             put(mut v, count, w - 18.0 - cw, 20.0, cw, 12.5, 0, th.muted)
         }
-        let n = s.backs.len()
+        let linked = s.backs.len()
+        let n = s.back_rows()
         let view_h = s.backs_view_h()
         let clip = v.style(ui.Style { clip_children: true })
         v.row("backs", ui.Box { w: .Fill, h: fixed(view_h), style: clip }) { mut v =>
@@ -1729,6 +1736,8 @@ priv fn info(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             let at = window_of(n, vault.app.BACK_H, s.backs_y, view_h)
             v.list("list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
                 for i in at.first..at.end {
+                    if i == linked { mentions_head(th, s, mut v, i); continue }
+                    if i > linked { mention(th, s, mut v, i, i - linked - 1); continue }
                     let style = v.style(press(th, 0.0))
                     v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.app.BACK_H), style }) { mut v =>
                         let name = fit(mut v, s.backs[i].name, w - 44.0, 13.0, 1)
@@ -1758,6 +1767,38 @@ priv fn info(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             }
         }
     }
+}
+
+priv fn mentions_head(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, row: u64) {
+    let w = vault.app.INFO_W
+    v.row_ix(row, ui.Box { w: .Fill, h: fixed(vault.app.BACK_H) }) { mut v =>
+        fill(mut v, 16.0, 14.0, w - 32.0, 1.0, rgb(th.line))
+        put(mut v, "Not linked yet", 16.0, 42.0, 160.0, 13.0, 2, th.soft)
+        let count = "${s.loose.len()}"
+        let cw = v.measure_text(count, ui.Font.sized(12.5, 0))
+        put(mut v, count, w - 18.0 - cw, 42.0, cw, 12.5, 0, th.muted)
+    }
+    wheel(mut v, .Backs)
+}
+
+/// A line that names the note, with a button that links it.
+priv fn mention(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, row: u64, i: u64) {
+    let w = vault.app.INFO_W
+    let m = s.loose[i].at
+    let style = v.style(press(th, 0.0))
+    v.row_ix(row, ui.Box { w: .Fill, h: fixed(vault.app.BACK_H), justify: .End, pad: ui.Insets { top: 4.0, right: 14.0 }, style }) { mut v =>
+        let name = fit(mut v, m.name, w - 92.0, 13.0, 1)
+        put(mut v, name, 16.0, 16.0, w - 92.0, 13.0, 1, th.text)
+        two_lines(th, mut v, m.text, 16.0, 35.0, w - 44.0)
+        let on = v.style(press(th, 5.0, .Some(tint(th, th.red, 0.14))))
+        v.col("link", box_of(44.0, 22.0, on)) { mut v =>
+            let tw = v.measure_text("Link", ui.Font.sized(12.0, 1))
+            put(mut v, "Link", (44.0 - tw) / 2.0, 11.0, tw, 12.0, 1, th.link)
+        }
+        v.on_click(.LinkMention(i))
+        v.describe_click_label("Link this mention in ${m.name}")
+    }
+    opens(mut v, m.path, .Some(m.line), .Backs)
 }
 
 /// A short excerpt over two lines, broken at a space.
@@ -2073,6 +2114,15 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     v.on_key(.Escape, ui.Mods {}, .Escape)
                     v.text("hint", if error.is_empty() { "Use a slash for nested folders. Paths in notes stay as written." } else { error.clone() }, text)
                     buttons(th, mut v, if new { "Create" } else { "Rename" }, .FolderOk, if new { .None } else { .Some("Delete") }, .FolderTrash)
+                }
+                .Tag { old, name, error } => {
+                    v.text("head", "Rename #$old", head)
+                    let field = v.style(ui.Style { overlay: true, ..field_style(th) })
+                    v.field("name", "New name", name, ui.FieldSpec { w: .Fill, h: fixed(36.0), style: field }, { move t => .TagName(t) })
+                    v.on_key(.Enter, ui.Mods {}, .TagOk)
+                    v.on_key(.Escape, ui.Mods {}, .Escape)
+                    v.text("hint", if error.is_empty() { "Every note that has it changes, with the tags under #$old/. Code blocks and bases stay as written." } else { error.clone() }, text)
+                    buttons(th, mut v, "Rename", .TagOk, .None)
                 }
                 .RemoveFolder(path) => {
                     v.text("head", "Move folder to trash?", head)
