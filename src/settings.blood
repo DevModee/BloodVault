@@ -193,10 +193,10 @@ pub fn dot_folder(path: str) -> bool {
 
 /// True when the note is inside one of the folders the user excluded.
 pub fn in_folder(path: str, folders: Vec<str>) -> bool {
+    let full = vault.scan.name_key(path)
     for folder in folders {
-        if path.len() < folder.len() || !path.is_char_boundary(folder.len()) { continue }
-        if !std.text.eq_ignore_ascii_case(path[0..folder.len()], folder) { continue }
-        if path.len() == folder.len() || path.byte(folder.len()) == '/' { return true }
+        let key = vault.scan.name_key(folder)
+        if full == key || full.starts_with("$key/") { return true }
     }
     false
 }

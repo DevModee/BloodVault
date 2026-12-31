@@ -347,3 +347,9 @@ test "settings messages update state and queue their own saving jobs" {
     vault.app.update(mut s, .AiRemoveKey { provider: .OpenAI }, mut cmds)
     assert s.jobs.contains(.AiRemoveKey { provider: .OpenAI })
 }
+
+test "an excluded folder is recognized in any case, accents included" {
+    assert vault.settings.in_folder("\u{d1}and\u{fa}/Diario.md", ["\u{f1}and\u{fa}"])
+    assert vault.settings.in_folder("Cafe\u{301}/a.md", ["CAF\u{c9}"])
+    assert !vault.settings.in_folder("Cafes/a.md", ["Cafe"]) && !vault.settings.in_folder("Cafe\u{301}/a.md", ["Cafe"])
+}
