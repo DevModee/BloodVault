@@ -1,0 +1,117 @@
+/// Bases, scripts and vault-wide edits through the app, against a real folder.
+namespace vault.views.tests
+
+priv fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = "$root/$rel"
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? root.clone())?
+    std.sys.Fs.write(full, std.bytes.of_str(text))?
+}
+
+priv fn get(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded("$root/$rel", 100000)?
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+priv fn send(mut s: vault.app.State, move m: vault.app.Msg) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
+    let cmds = ui.Cmds<vault.app.Msg>.new()
+    vault.app.update(mut s, move m, mut cmds)
+    provide { vault.page.Metrics.Grid } {
+        let fonts = vault.page.Fonts.new()
+        // A page may ask for work, and the work may change the page.
+        for _ in 0..3 {
+            let _ = vault.work.run(mut s, 0)
+            let _ = s.sync(mut fonts)
+        }
+    }
+}
+
+priv fn start(root: str) -> vault.app.State needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } fails { std.sys.IoError } {
+    let s = vault.app.State.new()
+    s.loaded(root, vault.disk.load(root)?)
+    send(mut s, .Idle)
+    s
+}
+
+/// The rows of the page in front, one text each.
+priv fn rows(s: vault.app.State) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in s.tabs[s.active].page.lines {
+        let row = ""
+        for g in l.segs { if !row.is_empty() { row.push("|") }; row.push(g.text) }
+        if !row.is_empty() { out.push(move row) }
+    }
+    out
+}
+
+/// Follows the link that reads `text` in the page in front.
+priv fn follow(mut s: vault.app.State, text: str) needs { std.test.Asserts, std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
+    let found: Option<u32> = .None
+    for l in s.tabs[s.active].page.lines { for g in l.segs { if g.text == text && g.look.link != vault.page.NO_LINK && found is .None { found = .Some(g.look.link) } } }
+    if found is .None { std.r#test.fail_msg("no link reads $text in ${std.text.join(rows(s), " / ")}") }
+    if found is .Some(at) { send(mut s, .Link { at, fresh: false }) }
+}
+
+priv const BASE: str = "filters: file.hasTag(\"book\")\nviews:\n  - type: table\n    name: All\n    order: [file.name, pages]\n  - type: list\n    name: Long\n    filters: pages > 300\n"
+
+test "a base file opens as a tab, switches views and follows its notes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Dune.md", "---\ntags: book\npages: 412\n---\n")?
+        put(root, "Emma.md", "---\ntags: book\npages: 200\n---\n")?
+        put(root, "Home.md", "![[Books.base#Long]]\n\n[[Books.base]] [[Books.base#Long|long ones]]\n")?
+        put(root, "Lists/Books.base", BASE)?
+        let s = start(root)?
+        assert s.ix.len() == 3 && s.ix.bases.len() == 1
+        send(mut s, .Open { path: "Home.md", fresh: false, line: .None })
+        assert rows(s)[0..3].to_vec() == ["All|·|Long", "Dune", "1 note"]
+        follow(mut s, "long ones")
+        assert s.active_path() == "Lists/Books.base"
+        send(mut s, .Back)
+        follow(mut s, "Books.base")
+        assert s.active_path() == "Lists/Books.base"
+        assert rows(s) == ["All|·|Long", "Name|pages", "Dune|412", "Emma|200", "2 notes"]
+        follow(mut s, "Long")
+        assert rows(s) == ["All|·|Long", "Dune", "1 note"]
+        // The formatted editor would show YAML as Markdown, so a base opens in Split.
+        send(mut s, .SetMode(.Write))
+        assert s.tabs[s.active].mode == .Split
+        let end = s.tabs[s.active].buf.text.len()
+        s.tabs[s.active].buf.place(end, false)
+        send(mut s, .Edit(.Insert("  - type: list\n    name: Third\n")))
+        send(mut s, .Save)
+        assert get(root, "Lists/Books.base")?.ends_with("name: Third\n")
+        assert s.ix.len() == 3 && s.ix.bases[0].text.ends_with("name: Third\n")
+        send(mut s, .Rename)
+        assert s.dialog is .None && s.note_bad
+        send(mut s, .Delete)
+        assert s.dialog is .None && std.sys.Fs.exists("$root/Lists/Books.base")?
+        send(mut s, .SetMode(.Read))
+        follow(mut s, "Dune")
+        assert s.active_path() == "Dune.md"
+    }
+}
+
+test "a base that changes on disk is read again, and its notes change its rows" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Dune.md", "---\ntags: book\npages: 412\n---\n")?
+        put(root, "Books.base", BASE)?
+        let s = start(root)?
+        send(mut s, .Open { path: "Books.base", fresh: false, line: .None })
+        assert rows(s)[2] == "Dune|412"
+        put(root, "Dune.md", "---\ntags: book\npages: 5\n---\n")?
+        send(mut s, .Refresh)
+        assert rows(s)[2] == "Dune|5"
+        put(root, "Books.base", BASE.replace("pages]", "pages, tags]"))?
+        send(mut s, .Refresh)
+        assert rows(s)[1] == "Name|pages|tags"
+        put(root, "Books.base", "views:\n\t- broken")?
+        send(mut s, .Refresh)
+        let shown = rows(s)
+        assert shown[shown.len() - 1].starts_with("This base cannot be shown")
+    }
+}
