@@ -325,7 +325,7 @@ pub fn restore(mut s: vault.app.State, session: str) needs { std.sys.Fs, std.sys
         if s.tabs.len() >= TABS_KEPT { break }
         if line.len() < 3 || line.byte(1) != '\t' { continue }
         let path: str = line[2..line.len()].clone()
-        if s.ix.find_path(path) is .None && !s.canvases.contains(path) { continue }
+        if s.ix.find_path(path) is .None && !s.canvases.contains(path) && !(vault.path.is_base(path) && s.ix.find_base(path) is .Some(_)) { continue }
         let mark = line.byte(0)
         let mode: vault.app.Mode = if mark == 'w' || mark == 'W' { .Write } else if mark == 's' || mark == 'S' { .Split } else { .Read }
         // 0.7.1 could record the launch note twice. Preserve the selected view.
@@ -778,6 +778,7 @@ priv fn shrink(px: [u8], w: u64, h: u64, k: u64) -> Vec<u8> {
 
 /// Puts `text` in the index when it differs from what is there.
 priv fn learn(mut s: vault.app.State, path: str, text: str) needs { std.sys.Fs, std.sys.Clock, vault.disk.Birth } {
+    if vault.path.is_base(path) { s.ix.put_base(path, text); s.ix_rev += 1; return }
     if s.ix.find_path(path) is .Some(id) && plain(s.ix.notes[id.to_u64()].text) == text { return }
     let original: Option<std.time.DateTime> = if s.ix.find_path(path) is .Some(id) { s.ix.notes[id.to_u64()].created } else { .None }
     s.ix.put(path, text.clone())
@@ -895,7 +896,7 @@ priv fn refresh(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Clock, std.t
     // A folder that cannot be read right now is left as it was.
     let got = vault.disk.load(s.root) catch { std.sys.IoError { .. } => return }
     s.setup = settings(s.root)
-    let same = got.index.len() == s.ix.len() && got.index.folders == s.ix.folders && got.pictures == s.files && got.skipped.len() == s.skipped && got.canvases == s.canvases
+    let same = got.index.len() == s.ix.len() && got.index.folders == s.ix.folders && got.pictures == s.files && got.skipped.len() == s.skipped && got.canvases == s.canvases && got.index.bases == s.ix.bases
     let i: u64 = 0
     while same && i < got.index.len() {
         if s.ix.find_path(got.index.notes[i].path) is .Some(id) {

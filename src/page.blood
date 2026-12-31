@@ -110,6 +110,16 @@ pub enum Target {
     Task { at: u64 }
     Result { path: str }
     Tick { path: str, line: u32, text: str, done: bool }
+    /// Another view of a base, by the key it has in `Extra.views`.
+    View { key: u64, at: u64 }
+}
+
+/// What a page needs besides its text and the index.
+pub struct Extra {
+    /// The clock on the wall, in seconds.
+    pub now: f64 = 0.0
+    /// The view picked in each base that has several.
+    pub views: Map<u64, u64> = Map.new()
 }
 
 pub struct Page {
@@ -584,7 +594,7 @@ priv fn Spans.add(mut s: Spans, text: str, look: Look) {
 
 priv fn is_image(name: str) -> bool {
     let low = std.text.ascii_lower_str(name)
-    for ext in [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".pdf", ".mp3", ".mp4", ".webm", ".canvas", ".base"] {
+    for ext in [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".bmp", ".pdf", ".mp3", ".mp4", ".webm", ".canvas"] {
         if low.ends_with(ext) { return true }
     }
     false
@@ -976,7 +986,7 @@ pub fn build_with(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool,
     render(text, width, mut fonts, known, shot, vault.index.build([], []), "", 0)
 }
 
-pub fn render(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool, shot: |str| -> Option<Shot>, ix: vault.index.Index, today: str, skipped: u64, origin: u32 = vault.index.NONE) -> Page needs { Metrics } {
+pub fn render(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool, shot: |str| -> Option<Shot>, ix: vault.index.Index, today: str, skipped: u64, origin: u32 = vault.index.NONE, extra: Extra = Extra {}) -> Page needs { Metrics } {
     let f = Flow { right: width }
     let base = vault.scan.body_start(text)
     if base > 0 { f.props(text, mut fonts) }
@@ -1049,6 +1059,12 @@ pub fn render(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool, sho
                         let raw = std.text.from_utf8_lossy(data).trim()
                         if raw.len() > 1 && hidden(raw, 1, inner) is .Some((k, end)) && end == raw.len() {
                             let name = vault.scan.link_target(inner[k])
+                            if vault.path.is_base(name) {
+                                if ix.find_base(name, vault.path.folder(ix.notes[origin.to_u64()].path)) is .Some(at) {
+                                    f.base(ix, ix.bases[at].text, vault.refs.fragment(inner[k]), skipped, origin, extra, mut fonts)
+                                } else { f.notice("There is no $name in this vault", mut fonts) }
+                                continue
+                            }
                             if ix.resolve(name, origin) is .Some(id) && id != origin {
                                 f.embed(ix, id, vault.refs.fragment(inner[k]), today, skipped, mut fonts)
                                 continue
@@ -1084,6 +1100,8 @@ pub fn render(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool, sho
                         let q = vault.dql.run(ix, source, today, skipped)
                         if !q.error.is_empty() { f.code(source, mut fonts); f.notice(q.error, mut fonts) }
                         else { f.results(ix, q, mut fonts) }
+                    } else if std.text.eq_ignore_ascii_case(lang.trim(), "base") {
+                        f.base(ix, source, "", skipped, origin, extra, mut fonts)
                     } else if std.text.eq_ignore_ascii_case(lang.trim(), "dataviewjs") {
                         f.code(source, mut fonts)
                         f.notice("DataviewJS is not run", mut fonts)
@@ -1267,6 +1285,127 @@ priv fn Flow.results(mut f: Flow, ix: vault.index.Index, q: vault.dql.Results, m
             f.text(pieces, BODY_H, BODY_PT, mut fonts)
             f.left = x
         }
+    }
+}
+
+/// The natural width of a column is read from its first rows.
+priv const ROWS_MEASURED: u64 = 200
+
+/// One view of a base: its name and the others, then its rows.
+priv fn Flow.base(mut f: Flow, ix: vault.index.Index, source: str, named: str, skipped: u64, origin: u32, extra: Extra, mut fonts: Fonts) needs { Metrics } {
+    let key = std.hash.xxh64(source, std.hash.xxh64(named, 0))
+    let picked = extra.views.lookup(key)
+    let q = vault.bases.run(ix, source, extra.now, origin, picked ?? 0, if picked is .None { named } else { "" }, skipped)
+    if q.names.len() > 1 {
+        let names: Vec<Piece> = []
+        for i in 0..q.names.len() {
+            if i > 0 { names.push(Piece { text: " \u{b7} ", look: Look { size: CELL_PT, ink: .Muted } }) }
+            let look = Look { size: CELL_PT, face: SEMIBOLD, ink: .Strong }
+            if i != q.at { look = Look { size: CELL_PT, ink: .Link, link: add_target(mut f.page.targets, .View { key, at: i }) } }
+            names.push(Piece { text: q.names[i].clone(), look })
+        }
+        f.text(names, BODY_H, CELL_PT, mut fonts)
+        f.gap = 8.0
+    }
+    if !q.error.is_empty() { f.code(source, mut fonts, "yaml"); f.notice(q.error, mut fonts); return }
+    if q.count == 0 { f.notice("No matches", mut fonts); return }
+    if q.kind == "table" { f.base_table(q, mut fonts) } else { f.base_list(q, mut fonts) }
+    f.gap = 6.0
+    let many = if q.count == 1 { "1 note" } else { "${q.count} notes" }
+    f.notice(if q.shown < q.count { "$many, the first ${q.shown} shown" } else { many }, mut fonts)
+}
+
+/// A cell of a base as text, with the link it carries.
+priv fn Flow.cell(mut f: Flow, c: vault.bases.Cell, look: Look) -> Piece {
+    let out = Piece { text: c.text.clone(), look }
+    if c.check is .Some(on) { out.text = if on { "Yes" } else { "No" }; if !on { out.look.ink = .Muted } }
+    let target: Option<Target> = if !c.path.is_empty() { .Some(.Result(c.path.clone())) } else if !c.web.is_empty() { .Some(.Web(c.web.clone())) } else { .None }
+    if target is .Some(t) { out.look.ink = .Link; out.look.link = add_target(mut f.page.targets, t.clone()) }
+    out
+}
+
+priv fn Flow.base_table(mut f: Flow, q: vault.bases.Shown, mut fonts: Fonts) needs { Metrics } {
+    let bold = Look { face: SEMIBOLD, size: CELL_PT, ink: .Strong }
+    let natural: Vec<f32> = []
+    let aligns: Vec<md.Align> = []
+    let head: Vec<Vec<Piece>> = []
+    for title in q.headings {
+        natural.push(std.num.max(fonts.sum(title, 0, title.len(), bold) + 26.0, 56.0))
+        aligns.push(.Left)
+        head.push([Piece { text: title.clone(), look: bold }])
+    }
+    let seen: u64 = 0
+    for g in q.groups {
+        for row in g.rows {
+            if seen >= ROWS_MEASURED { break }
+            seen += 1
+            for c in 0..row.len() { natural[c] = std.num.max(natural[c], std.num.min(fonts.sum(row[c].text, 0, row[c].text.len(), Look { size: CELL_PT }) + 26.0, 420.0)) }
+        }
+    }
+    let total: Vec<Vec<Piece>> = []
+    for c in 0..q.totals.len() {
+        natural[c] = std.num.max(natural[c], fonts.sum(q.totals[c], 0, q.totals[c].len(), bold) + 26.0)
+        total.push([Piece { text: q.totals[c].clone(), look: Look { size: CELL_PT, ink: .Muted } }])
+    }
+    let widths = fit_columns(natural, f.right - f.left)
+    let full: f32 = 0.0
+    for w in widths { full += w }
+    let edge = f.right
+    f.right = f.left + full
+    let (h, segs) = set_cells(head, widths, aligns, mut fonts)
+    f.push(.Row { head: true, odd: false, last: false }, h, move segs, false)
+    for g in q.groups {
+        if !g.title.is_empty() {
+            let title: Vec<Vec<Piece>> = [[Piece { text: "${g.title} (${g.rows.len()})", look: bold }]]
+            let (h, segs) = set_cells(title, [full], [.Left], mut fonts)
+            f.push(.Row { head: false, odd: false, last: false }, h, move segs, false)
+        }
+        for i in 0..g.rows.len() {
+            let cells: Vec<Vec<Piece>> = []
+            for c in g.rows[i] { cells.push([f.cell(c, Look { size: CELL_PT })]) }
+            let (h, segs) = set_cells(cells, widths, aligns, mut fonts)
+            f.push(.Row { head: false, odd: i % 2 == 0, last: i + 1 == g.rows.len() }, h, move segs, false)
+        }
+    }
+    if !total.is_empty() {
+        let (h, segs) = set_cells(total, widths, aligns, mut fonts)
+        f.push(.Row { head: true, odd: false, last: true }, h, move segs, false)
+    }
+    f.right = edge
+}
+
+/// Lists are one line a note. Cards and boards put each property under the name of the note.
+priv fn Flow.base_list(mut f: Flow, q: vault.bases.Shown, mut fonts: Fonts) needs { Metrics } {
+    for g in q.groups {
+        if !g.title.is_empty() {
+            f.want(14.0)
+            f.text([Piece { text: "${g.title} (${g.rows.len()})", look: Look { face: SEMIBOLD, ink: .Strong } }], BODY_H, BODY_PT, mut fonts)
+            f.gap = 4.0
+        }
+        for row in g.rows {
+            let x = f.left
+            f.left += STEP
+            if q.kind == "list" { f.mark = .Bullet { x } }
+            let pieces: Vec<Piece> = [f.cell(row[0], Look {})]
+            if q.kind == "list" {
+                for c in 1..row.len() {
+                    if row[c].text.is_empty() && row[c].check is .None { continue }
+                    pieces.push(Piece { text: " \u{b7} ", look: Look { ink: .Muted } })
+                    pieces.push(f.cell(row[c], Look { size: CELL_PT, ink: .Muted }))
+                }
+            } else { f.want(10.0); pieces[0].look.face = SEMIBOLD }
+            f.text(pieces, BODY_H, BODY_PT, mut fonts)
+            if q.kind != "list" {
+                for c in 1..row.len() {
+                    if row[c].text.is_empty() && row[c].check is .None { continue }
+                    f.text([Piece { text: "${q.headings[c]}:", look: Look { size: CELL_PT, ink: .Muted } }, Piece { text: " ", look: Look { size: CELL_PT } }, f.cell(row[c], Look { size: CELL_PT })], CELL_H, CELL_PT, mut fonts)
+                }
+            }
+            f.left = x
+        }
+    }
+    for c in 0..q.totals.len() {
+        if !q.totals[c].is_empty() { f.want(8.0); f.notice("${q.headings[c]}: ${q.totals[c]}", mut fonts) }
     }
 }
 

@@ -447,7 +447,7 @@ priv fn tree_row(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, i:
                 if on { fill(mut v, 0.0, 0.0, 3.0, vault.app.TREE_H, rgb(th.red)) }
                 let name = fit(mut v, vault.path.stem(path), w - x - 12.0, 13.0, if on { 1 } else { 0 })
                 put(mut v, name, x, 14.0, w - x - 12.0, 13.0, if on { 1 } else { 0 }, if on { th.text } else { th.soft })
-                put(mut v, "canvas", w - 54.0, 14.0, 44.0, 10.0, 0, th.muted)
+                put(mut v, if vault.path.is_base(path) { "base" } else { "canvas" }, w - 54.0, 14.0, 44.0, 10.0, 0, th.muted)
             }
             opens(mut v, path, .None, .Tree)
         }

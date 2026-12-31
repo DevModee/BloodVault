@@ -329,6 +329,7 @@ pub struct Tab {
 pub enum Node {
     Folder { path: str, depth: u64, open: bool }
     Note { path: str, depth: u64 }
+    /// A canvas or a base.
     Canvas { path: str, depth: u64 }
 }
 
@@ -424,6 +425,8 @@ pub struct State {
     pub pictures: Vec<Picture> = []
     /// Grows whenever a picture is ready or thrown away.
     pub pic_rev: u64 = 0
+    /// What pages show besides the text and the index.
+    pub extra: vault.page.Extra = vault.page.Extra {}
     /// Window images nothing points at any more.
     pub dropped: Vec<u64> = []
     priv tree_key: Listed = Listed {}
@@ -818,6 +821,8 @@ pub fn State.show(mut s: State, path: str, move d: vault.disk.Doc, fresh: bool, 
         path: path.clone(), buf: vault.edit.Buffer.new(d.text.clone()), saved: d.text.clone()
         crlf: d.crlf, bom: d.bom, read_only: d.read_only, stamp: d.stamp, mode: mode ?? keep
     }
+    // The formatted editor is for Markdown. A base shows its YAML next to its rows.
+    if vault.path.is_base(path) && t.mode == .Write { t.mode = .Split }
     if s.find is .Some(f) && f.path == path { s.find = .Some(Find { text: f.text.clone(), swap: f.swap.clone() }) }
     if line is .None { t.read_y = s.place_of(path) }
     if line is .Some(n) { t.jump_to(n) }
@@ -1106,9 +1111,11 @@ priv fn State.follow(mut s: State, at: u32, fresh: bool) {
         .Web(url) => s.jobs.push(.Url(url))
         .Task(at) => s.toggle_task(at)
         .Result(path) => s.open(path, fresh, .None, true)
+        .View { key, at } => { s.extra.views.insert(key, at); s.pic_rev += 1 }
         .Tick { path, line, text, done } => s.jobs.push(.Tick { path, line, text, done })
         .Note(name) => s.go(name, fresh)
         .Anchor { name, part } => {
+            if vault.path.is_base(name) { s.go(name, fresh); return }
             let from = s.ix.find_path(s.active_path()) ?? vault.index.NONE
             let relative = name.starts_with("./") || name.starts_with("../")
             let dest = if !relative && vault.path.is_markdown(name) { s.ix.find_path(name) } else { s.ix.resolve(name, from) }
@@ -1133,6 +1140,11 @@ priv fn State.filter_by(mut s: State, move name: str) {
 
 /// Opens the note `name` links to, or creates it when there is none.
 priv fn State.go(mut s: State, name: str, fresh: bool) {
+    if vault.path.is_base(name) {
+        if s.ix.find_base(name, vault.path.folder(s.active_path())) is .Some(at) { let path = s.ix.bases[at].path.clone(); s.open(path, fresh, .None, true) }
+        else { s.say("There is no $name in this vault", true) }
+        return
+    }
     let from = s.ix.find_path(s.active_path()) ?? vault.index.NONE
     if s.ix.resolve(name, from) is .Some(id) {
         let path = s.ix.notes[id.to_u64()].path.clone()
@@ -1473,9 +1485,10 @@ priv fn State.leave_overlay(mut s: State) -> bool {
     false
 }
 
-priv fn State.set_mode(mut s: State, mode: Mode) {
+priv fn State.set_mode(mut s: State, asked: Mode) {
     if s.tabs.is_empty() { return }
     let i = s.active
+    let mode: Mode = if asked == .Write && vault.path.is_base(s.tabs[i].path) { .Split } else { asked }
     if s.tabs[i].canvas is .Some(_) { return }
     let was = s.tabs[i].mode
     if was == mode { return }
@@ -1733,6 +1746,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Rename => if !s.tabs.is_empty() && s.dialog is .None {
             let path = s.active_path()
             if vault.path.is_canvas(path) { s.say("Canvas files are read-only for now", true); return }
+            if vault.path.is_base(path) { s.say("Bases cannot be renamed here yet", true); return }
             s.palette = .None
             s.dialog = .Name { text: if vault.path.extension_len(path) == 9 { path.clone() } else { vault.path.without_extension(path) }, from: .Some(path.clone()), error: "" }
             cmds.focus(name_id())
@@ -1741,6 +1755,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .Delete => if !s.tabs.is_empty() && s.dialog is .None {
             let path = s.active_path()
             if vault.path.is_canvas(path) { s.say("Canvas files are read-only for now", true); return }
+            if vault.path.is_base(path) { s.say("Bases cannot be deleted here yet", true); return }
             // The trash gets the text as it is on screen.
             s.autosave()
             s.palette = .None
@@ -2327,9 +2342,12 @@ priv fn grow(s: State, dir: str, depth: u64, mut out: Vec<Node>) {
     for c in s.canvases {
         if vault.path.folder(c) == dir { names.push(c.clone()) }
     }
+    for b in s.ix.bases {
+        if vault.path.folder(b.path) == dir { names.push(b.path.clone()) }
+    }
     names.sort_by { a, b => vault.path.natural(vault.path.stem(a), vault.path.stem(b)) }
     for path in move names {
-        if vault.path.is_canvas(path) { out.push(.Canvas { path, depth }) }
+        if vault.path.is_canvas(path) || vault.path.is_base(path) { out.push(.Canvas { path, depth }) }
         else { out.push(.Note { path, depth }) }
     }
 }
@@ -2447,9 +2465,10 @@ pub fn State.sync(mut s: State, mut fonts: vault.page.Fonts) -> bool needs { vau
         if s.tabs[i].page_key != key {
             let from = s.ix.find_path(s.tabs[i].path) ?? vault.index.NONE
             let folder = vault.path.folder(s.tabs[i].path)
-            let text = s.tabs[i].buf.text
+            s.extra.now = if s.now is .Some(now) { vault.bases.seconds("$now") } else { vault.bases.seconds(s.date_key) }
+            let text: str = if vault.path.is_base(s.tabs[i].path) { "~~~~~~~~base\n${s.tabs[i].buf.text}\n~~~~~~~~" } else { s.tabs[i].buf.text.clone() }
             let page = if text.contains("![[") || text.contains("```") || text.contains("~~~") {
-                vault.page.render(text, w, mut fonts, { name => s.ix.resolve(name, from) is .Some(_) }, { name => s.shot(folder, name) }, s.ix, s.date_key, s.skipped, from)
+                vault.page.render(text, w, mut fonts, { name => s.ix.resolve(name, from) is .Some(_) || (vault.path.is_base(name) && s.ix.find_base(name, folder) is .Some(_)) }, { name => s.shot(folder, name) }, s.ix, s.date_key, s.skipped, from, s.extra)
             } else if text.contains("!") {
                 vault.page.build_with(text, w, mut fonts, { name => s.ix.resolve(name, from) is .Some(_) }, { name => s.shot(folder, name) })
             } else { vault.page.build(text, w, mut fonts, { name => s.ix.resolve(name, from) is .Some(_) }) }
