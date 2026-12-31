@@ -233,7 +233,8 @@ priv fn compare(a: Value, b: Value) -> std.Ordering {
     a.text.cmp(b.text)
 }
 
-priv fn metadata(text: str, page: bool = false) -> Vec<vault.scan.Field> {
+/// The properties of `text` with its `key:: value` fields. `page` leaves out those of tasks.
+pub fn metadata(text: str, page: bool = false) -> Vec<vault.scan.Field> {
     let fields = vault.scan.fields(text)
     if !text.contains("::") { return fields }
     let skip = vault.app.fences(text)

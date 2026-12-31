@@ -74,7 +74,7 @@ pub fn listed(text: str) -> Vec<str> {
     out
 }
 
-priv fn answer() -> str needs { Js } {
+pub fn answer() -> str needs { Js } {
     let buf = std.bytes.Bytes.zeroed(Js.reply_len())
     let out: [u8] = buf.slice_mut(0u64, Js.reply_len())
     let _ = Js.reply(mut out)
@@ -82,7 +82,7 @@ priv fn answer() -> str needs { Js } {
 }
 
 /// The first line of what the engine said, for the status bar.
-priv fn complaint() -> str needs { Js } {
+pub fn complaint() -> str needs { Js } {
     let said = answer()
     for line in said.split("\n") { return line.clone() }
     said

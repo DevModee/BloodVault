@@ -1,0 +1,84 @@
+/// The scripts of a note, run by the engine against an index.
+namespace vault.scripts.tests
+
+priv fn sample() -> vault.index.Index {
+    vault.index.build([
+        vault.index.Note.new("Books/Dune.md", "---\ntags: [book, sci-fi/classic]\nrating: 5\nread: 2026-03-02\nauthor: \"[[Herbert]]\"\n---\nstatus:: done\n- [ ] Lend it to Ana [due:: 2026-05-01]\n- [x] Finish it"),
+        vault.index.Note.new("Books/Emma.md", "---\ntags: book\nrating: 3\nread: 2026-01-20\n---\nBefore [[Dune]] | after\n- [ ] Buy | keep"),
+        vault.index.Note.new("Herbert.md", "---\nborn: 1920\n---\nBorn in Tacoma"),
+        vault.index.Note.new("Daily/2026-12-31.md", "Read [[Emma]]"),
+    ], [])
+}
+
+/// Checks what the script leaves, and shows it when it is something else.
+priv fn wrote(code: str, want: str) needs { vault.plugins.Js, std.test.Asserts } {
+    let got = ran(code)
+    if got != want { std.r#test.fail_msg("$code\n  gave: $got\n  want: $want") }
+}
+
+/// What the script leaves in `Herbert.md`, or why it stopped.
+priv fn ran(code: str) -> str needs { vault.plugins.Js } {
+    let got = vault.scripts.run(sample(), [vault.scripts.Wanted { key: 1, path: "Herbert.md", code: code.clone() }], 7)
+    if got.len() != 1 { return "${got.len()} results" }
+    if got[0].said.error.is_empty() { got[0].said.text.clone() } else { "stopped: ${got[0].said.error}" }
+}
+
+test "pages are filtered, sorted and written as Markdown" {
+    provide { vault.plugins.Js } {
+        wrote("dv.table(['Book', 'Rating'], dv.pages('#book').sort(p => p.rating, 'desc').map(p => [p.file.link, p.rating]))", "| Book | Rating |\n| --- | --- |\n| [[Books/Dune\\|Dune]] | 5 |\n| [[Books/Emma\\|Emma]] | 3 |")
+        wrote("dv.header(2, 'Read'); dv.list(dv.pages('\"Books\" and -#sci-fi').file.name)", "## Read\n\n- Emma")
+        wrote("dv.paragraph(dv.current().born + 1)", "1921")
+        wrote("dv.paragraph(dv.page('Dune').author)", "[[Herbert|Herbert]]")
+        wrote("dv.paragraph(dv.page('Dune').status + ' ' + dv.page('Books/Dune').file.tags.length)", "done 3")
+        wrote("dv.list(dv.current().file.inlinks)", "- [[Books/Dune|Dune]]")
+        wrote("for (const g of dv.pages('#book').groupBy(p => p.rating > 4)) dv.paragraph(g.key + ': ' + g.rows.file.name.join())", "false: Emma\n\ntrue: Dune")
+        wrote("dv.paragraph(dv.pages('[[Dune]] or outgoing([[2026-12-31]])').file.name)", "Emma")
+        wrote("dv.paragraph(dv.pages().rating.sum() / dv.pages('#book').length)", "4")
+        wrote("await Promise.resolve(); dv.span('late')", "late")
+        wrote("const x = 1", "")
+    }
+}
+
+test "dates read, compare, move and print" {
+    provide { vault.plugins.Js } {
+        wrote("dv.list(dv.pages('#book').where(p => p.read > dv.date('2026-02-01')).map(p => p.read))", "- 2026-03-02")
+        wrote("dv.span(dv.page('Dune').read.toFormat('dd/MM/yyyy EEE'))", "02/03/2026 Mon")
+        wrote("dv.span(dv.date('2026-01-31').plus({ months: 1 }))", "2026-02-28")
+        wrote("dv.span(dv.date('2026-03-10').diff(dv.date('2026-03-01'), 'days').days)", "9")
+        wrote("dv.span(dv.date('2026-03-10').minus(dv.duration('2 days')))", "2026-03-08")
+        wrote("dv.span(dv.date('2026-12-31').weekNumber + ' ' + dv.date('2027-01-01').weekNumber + ' ' + dv.date('2024-12-30').weekNumber + ' ' + dv.date('2026-01-01').weekNumber)", "53 53 1 1")
+        wrote("dv.span(dv.page('2026-12-31').file.day)", "2026-12-31")
+        wrote("dv.span(dv.date('2026-02-30'))", "-")
+    }
+}
+
+test "a task list keeps the note and line each box stands for" {
+    provide { vault.plugins.Js } {
+        let got = vault.scripts.run(sample(), [vault.scripts.Wanted { key: 1, path: "Herbert.md", code: "dv.header(1, 'Do'); dv.taskList(dv.pages('#book').file.tasks.where(t => !t.completed))" }], 7)
+        assert got[0].said.text == "# Do\n\n**[[Books/Dune|Dune]]** (1)\n\n- [ ] Lend it to Ana [due:: 2026-05-01]\n\n**[[Books/Emma|Emma]]** (1)\n\n- [ ] Buy | keep"
+        assert got[0].said.tasks.len() == 2
+        let lines = got[0].said.text.split("\n")
+        for b in got[0].said.tasks { assert lines[b.at] == "- [ ] ${b.text}" }
+        assert got[0].said.tasks[0].path == "Books/Dune.md" && got[0].said.tasks[0].line == 7
+        wrote("dv.span(dv.page('Dune').file.tasks[0].due)", "2026-05-01")
+    }
+}
+
+test "scripts say what is missing and one that never ends stops the round" {
+    provide { vault.plugins.Js } {
+        for (code, word) in [("document.createElement('a')", "document"), ("app.vault.getFiles()", "app"), ("this.container.innerHTML = 1; this.container.append('x')", "this.container"), ("await dv.view('x')", "dv.view"), ("dv.pages('#a &&')", "source"), ("moment()", "moment"), ("fetch('http://x')", "fetch"), ("nope(", ""), ("throw new Error('mine')", "mine"), ("dv.pages().where(p => p.x.y)", "")] {
+            let said = ran(code)
+            assert said.starts_with("stopped: ") && said.contains(word)
+        }
+        let all: Vec<vault.scripts.Wanted> = [
+            vault.scripts.Wanted { key: 1, path: "Herbert.md", code: "dv.span('fine')" },
+            vault.scripts.Wanted { key: 2, path: "Herbert.md", code: "while (true) {}" },
+            vault.scripts.Wanted { key: 3, path: "Herbert.md", code: "dv.span('after')" },
+        ]
+        let got = vault.scripts.run(sample(), all, 7)
+        assert got[0].said.text == "fine" && !got[0].stuck
+        assert got[1].stuck && got[1].said.error.contains("two seconds")
+        assert got[2].stuck && got[2].said.text.is_empty()
+        assert ran("await new Promise(() => {})").contains("never comes")
+    }
+}

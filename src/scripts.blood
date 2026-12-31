@@ -1,0 +1,150 @@
+/// DataviewJS: scripts of a note that read the index and write Markdown. They run in the engine
+/// of the plugins, off until the user turns them on, and cannot change or reach anything else.
+namespace vault.scripts
+
+/// How the switch is written among the plugins that are on. No folder can have this name.
+pub const SWITCH: str = "*dataviewjs"
+
+/// A script on a page: the note it is in and the key its result is kept under.
+@derive(Eq)
+pub struct Wanted {
+    pub key: u64
+    pub path: str
+    pub code: str
+}
+
+/// A task box a script wrote on line `at` of its result, and the line of the vault it stands for.
+@derive(std.Json)
+pub struct Box {
+    pub at: u64
+    pub path: str
+    pub line: u32
+    pub text: str
+}
+
+@derive(std.Json)
+pub struct Said {
+    pub text: str
+    pub error: str
+    pub tasks: Vec<Box>
+}
+
+/// What a script left, and the revision of the vault it read.
+pub struct Result {
+    pub said: Said
+    pub rev: u64
+    /// It ran out of time or memory, so it waits for its code to change.
+    pub stuck: bool = false
+}
+
+@derive(std.Json)
+priv struct Ask { op: str, path: str, code: str }
+
+pub fn key_of(path: str, code: str) -> u64 { std.hash.xxh64(code, std.hash.xxh64(path, 0)) }
+
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+
+priv fn list(items: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for x in items { out.push(quoted(x)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// JSON writes numbers in fewer ways than YAML, so only those pass as numbers.
+priv fn is_number(s: str) -> bool {
+    let i: u64 = 0
+    if s.starts_with("-") { i = 1 }
+    let from = i
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    if i == from || i - from > 15 || (s.byte(from) == '0' && i - from > 1) { return false }
+    if i == s.len() { return true }
+    if s.byte(i) != '.' { return false }
+    let dot = i + 1
+    i = dot
+    while i < s.len() && std.text.is_ascii_digit(s.byte(i)) { i += 1 }
+    i == s.len() && i > dot
+}
+
+priv fn value(n: vault.yaml.Node) -> str {
+    match n.kind {
+        .Scalar => {
+            if n.quoted { return quoted(n.text) }
+            let low = std.text.ascii_lower_str(n.text)
+            if low == "true" || low == "false" { return low }
+            if low.is_empty() || low == "null" || low == "~" { return "null" }
+            if is_number(n.text) { n.text.clone() } else { quoted(n.text) }
+        }
+        .List => {
+            let out: Vec<str> = []
+            for x in n.items { out.push(value(x)) }
+            "[${std.text.join(out, ",")}]"
+        }
+        .Map => {
+            let out: Vec<str> = []
+            for i in 0..n.keys.len() { out.push("${quoted(n.keys[i])}:${value(n.items[i])}") }
+            "{${std.text.join(out, ",")}}"
+        }
+    }
+}
+
+priv fn fields(all: Vec<vault.scan.Field>) -> str {
+    let out: Vec<str> = []
+    for x in all { out.push("[${quoted(x.key)},${quoted(x.value)}]") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// What scripts may read, as one message: properties, tags, links and tasks, not the text.
+pub fn facts(ix: vault.index.Index) -> str {
+    let out = "{\"op\":\"facts\",\"notes\":["
+    for i in 0..ix.notes.len() {
+        let note = ix.notes[i]
+        let links: Vec<str> = []
+        for to in note.to {
+            if to == vault.index.NONE { continue }
+            let path = ix.notes[to.to_u64()].path.clone()
+            if !links.contains(path) { links.push(move path) }
+        }
+        let tasks: Vec<str> = []
+        for t in vault.tasks.of(note.text) {
+            tasks.push("{\"line\":${t.line},\"done\":${t.done},\"text\":${quoted(t.text)},\"fields\":${fields(vault.dql.metadata(t.text, false))}}")
+        }
+        let made = if note.created is .Some(at) { "$at" } else { "" }
+        if i > 0 { out.push(",") }
+        out.push("{\"path\":${quoted(note.path)},\"size\":${note.bytes},\"mtime\":${quoted(note.modified)},\"ctime\":${quoted(made)},\"tags\":${list(note.tags)},\"aliases\":${list(note.aliases)},\"links\":${list(links)},")
+        out.push("\"front\":${value(vault.yaml.front(note.text))},\"fields\":${fields(vault.dql.metadata(note.text, true))},\"tasks\":[${std.text.join(tasks, ",")}]}")
+    }
+    out.push("]}")
+    out
+}
+
+priv fn failed(why: str, rev: u64, stuck: bool) -> Result { Result { said: Said { text: "", error: why.clone(), tasks: [] }, rev, stuck } }
+
+/// Starts an engine that knows the vault.
+priv fn ready(known: str) -> Option<str> needs { vault.plugins.Js } {
+    if vault.plugins.Js.open() != 0 { return .Some("the engine did not start") }
+    if vault.plugins.Js.send(std.bytes.of_str(known).view_of()) != 0 { return .Some("the vault is too large for scripts: ${vault.plugins.complaint()}") }
+    .None
+}
+
+/// Runs the scripts of a page, in order. One that runs out of time ends the round, so a page
+/// never holds the window longer than one of them may take.
+pub fn run(ix: vault.index.Index, all: Vec<Wanted>, rev: u64) -> Vec<Result> needs { vault.plugins.Js } {
+    defer vault.plugins.Js.close()
+    let out: Vec<Result> = []
+    let broken = ready(facts(ix)) ?? ""
+    for w in all {
+        if !broken.is_empty() { out.push(failed(broken, rev, true)); continue }
+        let ask = std.json.encode(Ask { op: "script", path: w.path.clone(), code: w.code.clone() })
+        if vault.plugins.Js.send(std.bytes.of_str(ask).view_of()) != 0 {
+            let why = vault.plugins.complaint()
+            out.push(failed(if why.contains("interrupted") { "it ran for more than two seconds" } else { why }, rev, true))
+            broken = "a script before it did not end"
+            continue
+        }
+        let said = vault.plugins.answer()
+        if said.is_empty() { out.push(failed("it waits for something that never comes", rev, true)); continue }
+        let got: Said = std.json.decode(said) catch { std.json.Bad { .. } => { out.push(failed("it gave nothing that can be shown", rev, true)); continue } }
+        out.push(Result { said: move got, rev })
+    }
+    out
+}
