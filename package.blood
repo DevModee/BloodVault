@@ -6,7 +6,7 @@ Package {
     src: "src"
     entry: "vault.main"
     toolchain: "0.0.27"
-    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     // The app has a window of its own, so Windows should not add a console.
     // Native helpers and the JavaScript engine that runs Obsidian plugins.
     ffi: Ffi {

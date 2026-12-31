@@ -1,0 +1,541 @@
+namespace vault.ai.tests
+
+priv fn sample() -> str {
+    let s = ""
+    s.push(": keepalive\n\n")
+    s.push("data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"pensando\"}}]}\n\n")
+    s.push("data: {\"choices\":[{\"delta\":{\"content\":\"Hola \"}}]}\n\n")
+    s.push("data: {\"choices\":[{\"delta\":{\"content\":\"ñandú\"}}]}\n\n")
+    s.push("data: {\"choices\":[{\"delta\":{\"content\":\"!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":7}}\n\n")
+    s.push("data: [DONE]\n\n")
+    s
+}
+
+priv fn good(s: vault.ai.Stream) -> bool {
+    let calls = s.tool_calls()
+    !s.bad && s.done && s.text == "Hola ñandú!" && s.finish == "stop"
+        && s.usage.prompt == 12 && s.usage.completion == 7 && calls.len() == 0
+}
+
+priv fn tool_sample() -> str {
+    let s = ""
+    s.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n")
+    s.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"note\",\"arguments\":\"th\\\":\\\"Plan.md\\\"}\"}}]}}]}\n\n")
+    s.push("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"list_notes\",\"arguments\":\"{\"}}]}}]}\n\n")
+    s.push("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+    s.push("data: [DONE]\n\n")
+    s
+}
+
+priv fn tools_ok(s: vault.ai.Stream) -> bool {
+    let calls = s.tool_calls()
+    calls.len() == 1 && calls[0].id == "call_1" && calls[0].name == "read_note"
+        && calls[0].arguments == "{\"path\":\"Plan.md\"}"
+        && !s.bad && s.done && s.finish == "tool_calls"
+}
+
+test "providers map to fixed destinations" {
+    let bf = vault.ai.Provider.Bf16
+    let oa = vault.ai.Provider.OpenAI
+    let ol = vault.ai.Provider.Ollama
+    let gk = vault.ai.Provider.Grok
+    let hm = vault.ai.Provider.Hermes
+    assert bf.dest() == 2 && oa.dest() == 3 && ol.dest() == 4 && gk.dest() == 0 && hm.dest() == 1
+    assert bf.name() == "bf16.ai" && oa.name() == "OpenAI" && ol.name() == "Ollama"
+    assert gk.name() == "Grok" && hm.name() == "Hermes"
+    assert bf.uses_key() && oa.uses_key() && gk.uses_key() && hm.uses_key() && !ol.uses_key()
+    assert bf.remote() && oa.remote() && gk.remote() && !ol.remote() && !hm.remote()
+}
+
+test "chat body always sends model, messages, stream and an output limit" {
+    let list: Vec<vault.ai.Message> = []
+    list.push(vault.ai.Message { role: "user", content: "hola" })
+    let body = vault.ai.chat_body("m1", move list, true, 0u64)
+    assert body.contains("\"model\":\"m1\"") && body.contains("\"messages\"")
+    assert body.contains("\"role\":\"user\"") && body.contains("\"content\":\"hola\"")
+    assert body.contains("\"stream\":true") && body.contains("\"max_tokens\":4096")
+    let again: Vec<vault.ai.Message> = []
+    let small = vault.ai.chat_body("m2", move again, false, 123u64)
+    assert small.contains("\"stream\":false") && small.contains("\"max_tokens\":123")
+}
+
+test "models list keeps ids and ignores other entries" {
+    let raw = "{\"data\":[{\"id\":\"model-a\",\"object\":\"model\"},{\"object\":\"model\"},{\"id\":\"model-b\"}]}"
+    let ids: Vec<str> = vault.ai.parse_models(raw) catch { std.json.Bad { .. } => [] }
+    assert ids.len() == 2 && ids[0] == "model-a" && ids[1] == "model-b"
+    let bad: bool = try {
+        let _ = vault.ai.parse_models("not json")?
+        false
+    } catch { std.json.Bad { .. } => true }
+    assert bad
+}
+
+test "server-sent events arrive whole or cut at any byte" {
+    let src = sample()
+    let data = std.bytes.of_str(src)
+    let total = data.len()
+    let whole = vault.ai.Stream.new()
+    whole.feed(src)
+    whole.flush()
+    assert good(whole)
+    for cut in 1..total {
+        let s = vault.ai.Stream.new()
+        s.feed(data.view_range(0, cut))
+        s.feed(data.view_range(cut, total))
+        s.flush()
+        assert good(s)
+    }
+    let bytewise = vault.ai.Stream.new()
+    for i in 0..total { bytewise.feed(data.view_range(i, i + 1)) }
+    bytewise.flush()
+    assert good(bytewise)
+}
+
+test "tool calls assemble from fragments and incomplete ones are dropped" {
+    let src = tool_sample()
+    let data = std.bytes.of_str(src)
+    let total = data.len()
+    let whole = vault.ai.Stream.new()
+    whole.feed(src)
+    whole.flush()
+    assert tools_ok(whole)
+    for cut in 1..total {
+        let s = vault.ai.Stream.new()
+        s.feed(data.view_range(0, cut))
+        s.feed(data.view_range(cut, total))
+        s.flush()
+        assert tools_ok(s)
+    }
+    // Stopping before the arguments close leaves no usable call.
+    let stopped = vault.ai.Stream.new()
+    stopped.feed("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"read_note\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}\n\n")
+    stopped.flush()
+    let calls = stopped.tool_calls()
+    assert calls.len() == 0 && !stopped.bad
+}
+
+test "comments, DONE and broken JSON are handled" {
+    let s = vault.ai.Stream.new()
+    s.feed(": keepalive\n")
+    s.feed("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
+    assert s.text == "ok" && !s.bad
+    s.feed("data: {broken\n\n")
+    assert s.bad
+    s.feed("data: {\"choices\":[{\"delta\":{\"content\":\"!\"}}]}\n\n")
+    assert s.text == "ok!"
+    let cut = vault.ai.Stream.new()
+    cut.feed("data: {\"choices\":[{\"delta\":{\"content\":\"fin\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"ta")
+    cut.flush()
+    assert cut.text == "fin" && cut.bad && !cut.done
+    let done = vault.ai.Stream.new()
+    done.feed("data: [DONE]\n")
+    done.flush()
+    assert done.done && !done.bad
+    let empty = vault.ai.Stream.new()
+    empty.feed("data: {\"choices\":[]}\n\n")
+    assert !empty.bad && empty.text.is_empty()
+}
+
+test "errors have their own wording and one retry" {
+    assert vault.ai.error_text(401, .Bf16) == "Access denied. Check the API key."
+    assert vault.ai.error_text(403, .OpenAI) == "Access denied. Check the API key."
+    assert vault.ai.error_text(402, .Bf16) == "No credit left for this service."
+    assert vault.ai.error_text(429, .Bf16) == "Rate limit reached. Try again later."
+    assert vault.ai.error_text(503, .Ollama) == "The model is busy. Try again in a moment."
+    assert vault.ai.error_text(529, .Bf16) == "The model is busy. Try again in a moment."
+    assert vault.ai.error_text(-1, .Ollama) == "Cannot reach Ollama on this computer."
+    assert vault.ai.error_text(-1, .Bf16) == "Connection failed. Check the service."
+    assert vault.ai.error_text(-2, .Bf16) == "Reply too large. Ask for a shorter answer."
+    assert vault.ai.error_text(-5, .Hermes).contains("stopped sending")
+    assert vault.ai.error_text(418, .OpenAI) == "Request failed (HTTP 418)."
+    assert vault.ai.retryable(429, false, false)
+    assert !vault.ai.retryable(429, true, false)
+    assert !vault.ai.retryable(429, false, true)
+    assert vault.ai.retryable(503, false, false) && vault.ai.retryable(529, false, false)
+    assert !vault.ai.retryable(402, false, false) && !vault.ai.retryable(500, false, false)
+}
+
+priv fn content_length(head: str) -> u64 {
+    let n = head.len()
+    let i: u64 = 0
+    while i + 15 <= n {
+        let tag = head[i..i + 15]
+        if tag == "Content-Length:" || tag == "content-length:" {
+            let p: u64 = i + 15
+            while p < n && head.byte(p) == ' ' { p = p + 1 }
+            let e: u64 = p
+            let v: u64 = 0
+            while e < n && head.byte(e) >= '0' && head.byte(e) <= '9' {
+                v = v * 10 + (head.byte(e).to_u64() - 48)
+                e = e + 1
+            }
+            return v
+        }
+        i = i + 1
+    }
+    0
+}
+
+priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv(conn, mut buf)?
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let at: u64 = std.text.find(text, "\r\n\r\n") catch { NotFound {} => continue }
+        let head = text[0..at].clone()
+        if n == 0 || text.len() >= at + 4 + content_length(head) { return text }
+    }
+}
+
+priv fn send_some(conn: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let _ = std.sys.Net.send(conn, data) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn wait_done() -> i32 needs { vault.ai.Transport, std.sys.Clock } {
+    let code = vault.ai.Transport.status()
+    while code == 0 {
+        std.time.sleep(std.time.millis(5))
+        code = vault.ai.Transport.status()
+    }
+    code
+}
+
+test "transport streams, lists models, reports errors and cancels stops" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.ai.Transport } {
+        // Each part arrives on its own and the first text is visible before the end.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            let stream = vault.ai.Stream.new()
+            let offset: u64 = 0
+            let saw_partial = false
+            let first_ms: u64 = 0
+            let done_ms: u64 = 0
+            let t = std.time.Timer.start()
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let req = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let p1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Hola \"}}]}\n\n"
+                    let p2 = "data: {\"choices\":[{\"delta\":{\"content\":\"mundo\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n"
+                    let p3 = "data: [DONE]\n\n"
+                    let total = p1.len() + p2.len() + p3.len()
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $total\r\nConnection: close\r\n\r\n")
+                    send_some(conn, p1)
+                    std.time.sleep(std.time.millis(500))
+                    send_some(conn, p2)
+                    send_some(conn, p3)
+                    std.sys.Net.close_quiet(move conn)
+                    req
+                }
+                let key = "test-key"
+                let body = "{\"model\":\"m\",\"messages\":[],\"stream\":true}"
+                assert vault.ai.Transport.start(1, port.to_i32(), 5000, std.bytes.of_str(key).view_of(), std.bytes.of_str(body).view_of()) == 0
+                let busy_checked = false
+                loop {
+                    if !busy_checked {
+                        assert vault.ai.Transport.start(1, port.to_i32(), 5000, std.bytes.of_str(key).view_of(), std.bytes.of_str(body).view_of()) == -3
+                        busy_checked = true
+                    }
+                    let code = vault.ai.Transport.status()
+                    let buf = std.bytes.Bytes.zeroed(4096)
+                    let out: [u8] = buf.slice_mut(0u64, 4096u64)
+                    let n = vault.ai.Transport.read(mut out, offset)
+                    if n > 0 {
+                        let bytes = buf.into_vec()
+                        stream.feed(bytes[0..n])
+                        offset = offset + n
+                        if !saw_partial && !stream.text.is_empty() {
+                            saw_partial = code == 0
+                            first_ms = t.elapsed_ms()
+                        }
+                    }
+                    if code != 0 {
+                        done_ms = t.elapsed_ms()
+                        vault.ai.Transport.drop()
+                        assert code == 200
+                        break
+                    }
+                    std.time.sleep(std.time.millis(5))
+                }
+                stream.flush()
+                assert saw_partial
+                assert done_ms - first_ms >= 200
+                assert stream.text == "Hola mundo" && stream.done && !stream.bad && stream.finish == "stop"
+                assert stream.usage.prompt == 3 && stream.usage.completion == 2
+                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+                assert req.contains("POST /v1/chat/completions")
+                assert req.contains("Authorization: Bearer test-key")
+                assert req.contains("\"model\":\"m\"") && req.contains("\"stream\":true")
+            }
+        }
+        // GET /v1/models carries the key and returns the list.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let req = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let payload = "{\"data\":[{\"id\":\"model-a\"},{\"id\":\"model-b\"}]}"
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n")
+                    send_some(conn, payload)
+                    std.sys.Net.close_quiet(move conn)
+                    req
+                }
+                let key = "test-key"
+                assert vault.ai.Transport.get(1, port.to_i32(), 5000, std.bytes.of_str(key).view_of()) == 0
+                let code = wait_done()
+                let buf = std.bytes.Bytes.zeroed(65536)
+                let out: [u8] = buf.slice_mut(0u64, 65536u64)
+                let n = vault.ai.Transport.read(mut out, 0u64)
+                vault.ai.Transport.drop()
+                assert code == 200
+                let bytes = buf.into_vec()
+                let text = std.text.from_utf8_lossy(bytes[0..n])
+                let ids: Vec<str> = vault.ai.parse_models(text) catch { std.json.Bad { .. } => [] }
+                assert ids.len() == 2 && ids[0] == "model-a" && ids[1] == "model-b"
+                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+                assert req.starts_with("GET /v1/models HTTP/1.1")
+                assert req.contains("Authorization: Bearer test-key")
+            }
+        }
+        // 402, 429 and 529 come back as their HTTP codes and use our own words.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let i: u64 = 0
+                    while i < 3 {
+                        let conn: std.os.Fd = std.sys.Net.accept(l)?
+                        let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                        let status: i32 = if i == 0 { 402 } else if i == 1 { 429 } else { 529 }
+                        send_some(conn, "HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\nsecret body!")
+                        std.sys.Net.close_quiet(move conn)
+                        i = i + 1
+                    }
+                    "done"
+                }
+                let key = "k"
+                let body = "{\"model\":\"m\"}"
+                let codes = [402i32, 429i32, 529i32]
+                for i in 0..3 {
+                    assert vault.ai.Transport.start(1, port.to_i32(), 5000, std.bytes.of_str(key).view_of(), std.bytes.of_str(body).view_of()) == 0
+                    let got = wait_done()
+                    assert got == codes[i]
+                    let err = vault.ai.error_text(got, vault.ai.Provider.Bf16)
+                    assert !err.contains("secret") && !err.is_empty()
+                    assert vault.ai.retryable(got, false, false) == (i != 0)
+                    vault.ai.Transport.drop()
+                }
+                let _ = std.tasks.Task.join(move server)
+            }
+        }
+        // A reply over 512 KiB is cut at the limit and reported as -2.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let big = "x".repeat(524300)
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 524300\r\nConnection: close\r\n\r\n")
+                    send_some(conn, big)
+                    std.sys.Net.close_quiet(move conn)
+                    "ok"
+                }
+                assert vault.ai.Transport.start(1, port.to_i32(), 5000, std.bytes.of_str("k").view_of(), std.bytes.of_str("{}").view_of()) == 0
+                let code = wait_done()
+                let buf = std.bytes.Bytes.zeroed(524288)
+                let out: [u8] = buf.slice_mut(0u64, 524288u64)
+                let n = vault.ai.Transport.read(mut out, 0u64)
+                let more = vault.ai.Transport.read(mut out, 524288u64)
+                vault.ai.Transport.drop()
+                assert code == -2 && n == 524288 && more == 0
+                let bytes = buf.into_vec()
+                assert bytes[0] == 'x' && bytes[524287] == 'x'
+                let _ = std.tasks.Task.join(move server)
+            }
+        }
+        // A cut connection keeps the bytes that arrived before it failed.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: {\"x\":1}\n\n")
+                    std.sys.Net.close_quiet(move conn)
+                    "ok"
+                }
+                assert vault.ai.Transport.start(1, port.to_i32(), 5000, std.bytes.of_str("k").view_of(), std.bytes.of_str("{}").view_of()) == 0
+                let code = wait_done()
+                let buf = std.bytes.Bytes.zeroed(4096)
+                let out: [u8] = buf.slice_mut(0u64, 4096u64)
+                let n = vault.ai.Transport.read(mut out, 0u64)
+                vault.ai.Transport.drop()
+                assert code == -1 && n == 15
+                let bytes = buf.into_vec()
+                assert std.text.from_utf8_lossy(bytes[0..n]) == "data: {\"x\":1}\n\n"
+                let _ = std.tasks.Task.join(move server)
+            }
+        }
+        // Time without data cuts the request, keeps the text, and reports -5.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            let t = std.time.Timer.start()
+            let elapsed: u64 = 0
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let p1 = "data: {\"choices\":[{\"delta\":{\"content\":\"parcial\"}}]}\n\n"
+                    let p2 = "data: {\"choices\":[{\"delta\":{\"content\":\"tarde\"}}]}\n\n"
+                    let total = p1.len() + p2.len()
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $total\r\nConnection: close\r\n\r\n")
+                    send_some(conn, p1)
+                    std.time.sleep(std.time.millis(1500))
+                    send_some(conn, p2)
+                    std.sys.Net.close_quiet(move conn)
+                    "ok"
+                }
+                assert vault.ai.Transport.start(1, port.to_i32(), 300, std.bytes.of_str("k").view_of(), std.bytes.of_str("{}").view_of()) == 0
+                let code = wait_done()
+                elapsed = t.elapsed_ms()
+                let buf = std.bytes.Bytes.zeroed(4096)
+                let out: [u8] = buf.slice_mut(0u64, 4096u64)
+                let n = vault.ai.Transport.read(mut out, 0u64)
+                vault.ai.Transport.drop()
+                assert code == -5 && elapsed < 1200 && n > 0
+                let bytes = buf.into_vec()
+                let s = vault.ai.Stream.new()
+                s.feed(bytes[0..n])
+                s.flush()
+                assert s.text == "parcial"
+                let _ = std.tasks.Task.join(move server)
+            }
+        }
+        // Stopping several times in a row cancels each read, and the next ask still works.
+        for round in 0..5 {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            let stop_ms: u64 = 0
+            let got: u64 = 0
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let p1 = "data: {\"choices\":[{\"delta\":{\"content\":\"tramo\"}}]}\n\n"
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n")
+                    send_some(conn, p1)
+                    std.time.sleep(std.time.millis(600))
+                    std.sys.Net.close_quiet(move conn)
+                    "ok"
+                }
+                assert vault.ai.Transport.start(1, port.to_i32(), 5000, std.bytes.of_str("k").view_of(), std.bytes.of_str("{}").view_of()) == 0
+                while got == 0 {
+                    let buf = std.bytes.Bytes.zeroed(4096)
+                    let out: [u8] = buf.slice_mut(0u64, 4096u64)
+                    got = vault.ai.Transport.read(mut out, 0u64)
+                    if got == 0 { std.time.sleep(std.time.millis(5)) }
+                }
+                assert vault.ai.Transport.status() == 0
+                let t = std.time.Timer.start()
+                vault.ai.Transport.drop()
+                stop_ms = t.elapsed_ms()
+                assert stop_ms < 400
+                assert vault.ai.Transport.status() == -1
+                let _ = std.tasks.Task.join(move server)
+            }
+            assert got > 0 && round < 5
+        }
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+            let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+            let raw: i32 = std.os.into_raw(move listener)
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let p = "data: {\"choices\":[{\"delta\":{\"content\":\"listo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${p.len()}\r\nConnection: close\r\n\r\n")
+                    send_some(conn, p)
+                    std.sys.Net.close_quiet(move conn)
+                    "ok"
+                }
+                assert vault.ai.Transport.start(1, port.to_i32(), 5000, std.bytes.of_str("k").view_of(), std.bytes.of_str("{}").view_of()) == 0
+                let code = wait_done()
+                let buf = std.bytes.Bytes.zeroed(4096)
+                let out: [u8] = buf.slice_mut(0u64, 4096u64)
+                let n = vault.ai.Transport.read(mut out, 0u64)
+                vault.ai.Transport.drop()
+                assert code == 200 && n > 0
+                let bytes = buf.into_vec()
+                let s = vault.ai.Stream.new()
+                s.feed(bytes[0..n])
+                s.flush()
+                assert s.text == "listo" && s.done
+                let _ = std.tasks.Task.join(move server)
+            }
+        }
+        // Ollama is fixed to 127.0.0.1:11434 and sends no key.
+        {
+            let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(11434), std.sys.ListenOptions { backlog: 4 })?
+            let raw: i32 = std.os.into_raw(move listener)
+            scope {
+                let server = fork {
+                    let l: std.os.Fd = std.os.from_raw(raw)
+                    defer std.sys.Net.close_quiet(move l)
+                    let conn: std.os.Fd = std.sys.Net.accept(l)?
+                    let req = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let p = "data: {\"choices\":[{\"delta\":{\"content\":\"local\"}}]}\n\ndata: [DONE]\n\n"
+                    send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${p.len()}\r\nConnection: close\r\n\r\n")
+                    send_some(conn, p)
+                    std.sys.Net.close_quiet(move conn)
+                    req
+                }
+                assert vault.ai.Transport.start(4, 0, 5000, std.bytes.of_str("").view_of(), std.bytes.of_str("{}").view_of()) == 0
+                let code = wait_done()
+                let buf = std.bytes.Bytes.zeroed(4096)
+                let out: [u8] = buf.slice_mut(0u64, 4096u64)
+                let n = vault.ai.Transport.read(mut out, 0u64)
+                vault.ai.Transport.drop()
+                assert code == 200
+                let bytes = buf.into_vec()
+                let s = vault.ai.Stream.new()
+                s.feed(bytes[0..n])
+                s.flush()
+                assert s.text == "local"
+                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+                assert req.contains("POST /v1/chat/completions") && !req.contains("Authorization")
+            }
+        }
+    }
+}
