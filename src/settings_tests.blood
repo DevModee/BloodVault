@@ -1,0 +1,349 @@
+namespace vault.settings.tests
+
+priv fn put(root: str, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = "$root/$rel"
+    std.sys.Fs.make_dir_all(std.path.parent(full) ?? root.clone())?
+    std.sys.Fs.write(full, std.bytes.of_str(text))?
+}
+
+priv fn get(root: str, rel: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read_regular_bounded("$root/$rel", 100000)?
+    std.text.from_utf8_lossy(data.view_of())
+}
+
+test "settings default models and blank fields fall back" {
+    let s = vault.settings.Settings {}
+    assert s.provider is .None
+    assert s.model(.Bf16) == vault.settings.DEFAULT_BF16_MODEL
+    assert s.model(.OpenAI) == vault.settings.DEFAULT_OPENAI_MODEL
+    assert s.model(.Ollama) == vault.settings.DEFAULT_OLLAMA_MODEL
+    assert !s.is_chosen(.Bf16)
+    s.set_model(.Bf16, "  my-model  ")
+    assert s.bf16_model == "my-model" && s.model(.Bf16) == "my-model"
+    s.set_model(.Bf16, "   ")
+    assert s.bf16_model.is_empty() && s.model(.Bf16) == vault.settings.DEFAULT_BF16_MODEL
+    let long = "m".repeat(300)
+    s.set_model(.OpenAI, long)
+    assert s.openai_model.len() == vault.settings.MAX_MODEL_BYTES
+    s.provider = .Some(.OpenAI)
+    assert s.is_chosen(.OpenAI) && !s.is_chosen(.Bf16)
+}
+
+test "settings encode and decode without keys, and damage falls back" {
+    let s = vault.settings.Settings { provider: .Some(.OpenAI), bf16_model: "b/x", openai_model: "gpt-x", ollama_model: "llama-x" }
+    let raw = vault.settings.encode_settings(s)
+    assert raw.contains("\"provider\":\"openai\"") && !raw.contains("key")
+    let back = vault.settings.decode_settings(raw)
+    assert back == s
+    assert vault.settings.provider_slug(.Some(.Bf16)) == "bf16"
+    assert vault.settings.provider_slug(.Some(.Ollama)) == "ollama"
+    assert vault.settings.provider_slug(.None).is_empty()
+    assert vault.settings.provider_from("bf16") is .Some(.Bf16)
+    assert vault.settings.provider_from("openai") is .Some(.OpenAI)
+    assert vault.settings.provider_from("ollama") is .Some(.Ollama)
+    assert vault.settings.provider_from("grok").is_none()
+    for bad in ["not json", "", "{}", "{\"provider\":\"grok\"}", "{\"provider\":\"openai\",\"bf16_model\":\"\"}"] {
+        let got = vault.settings.decode_settings(bad)
+        assert got.provider is .None || bad == "{\"provider\":\"openai\",\"bf16_model\":\"\"}"
+        assert got.bf16_model == vault.settings.DEFAULT_BF16_MODEL
+        assert got.openai_model == vault.settings.DEFAULT_OPENAI_MODEL
+        assert got.ollama_model == vault.settings.DEFAULT_OLLAMA_MODEL
+    }
+    let broken = vault.settings.decode_settings("{\"provider\":\"openai\",\"bf16_model\":\"\"}")
+    assert broken.provider is .Some(.OpenAI) && broken.bf16_model == vault.settings.DEFAULT_BF16_MODEL
+}
+
+test "excluded folders fold case, keep notes alone and strip dot folders" {
+    let v = vault.settings.VaultAi {}
+    assert !v.read && v.excluded.is_empty()
+    assert vault.settings.clean_folder("  Work\\Notes/ ") is .Some(folder) && folder == "Work/Notes"
+    assert vault.settings.clean_folder("").is_none()
+    assert vault.settings.clean_folder("   ").is_none()
+    assert vault.settings.clean_folder("/absolute").is_none()
+    assert vault.settings.clean_folder("./").is_none()
+    assert vault.settings.clean_folder("../up").is_none()
+    assert vault.settings.add_exclusion(mut v, "Work\\Notes/") == .Added
+    assert v.excluded.len() == 1 && v.excluded[0] == "Work/Notes"
+    assert vault.settings.add_exclusion(mut v, "work/notes") == .Duplicate
+    assert vault.settings.add_exclusion(mut v, "/bad") == .Invalid
+    assert vault.settings.add_exclusion(mut v, "Private") == .Added
+    assert vault.settings.remove_exclusion(mut v, "WORK/NOTES")
+    assert v.excluded.len() == 1 && v.excluded[0] == "Private"
+    assert !vault.settings.remove_exclusion(mut v, "work/notes")
+    assert vault.settings.add_exclusion(mut v, "x") == .Added
+    v.excluded.clear()
+    for i in 0..vault.settings.MAX_EXCLUDED { let _ = vault.settings.add_exclusion(mut v, "folder$i") }
+    assert v.excluded.len() == vault.settings.MAX_EXCLUDED
+    assert vault.settings.add_exclusion(mut v, "one-too-many") == .Full
+
+    assert vault.settings.dot_folder(".obsidian/app.json")
+    assert vault.settings.dot_folder("a/.hidden/b.md")
+    assert !vault.settings.dot_folder("notes/a.md")
+    assert !vault.settings.dot_folder("a.b/c.md")
+    assert vault.settings.in_folder("Work/Notes/a.md", ["work/notes"])
+    assert vault.settings.in_folder("work", ["Work"])
+    assert !vault.settings.in_folder("Works/a.md", ["Work"])
+    assert !vault.settings.in_folder("Work", ["Work/Notes"])
+    let text = "---\ntags: [x]\nai: false\n---\nbody\n"
+    assert vault.settings.ai_false(text)
+    assert vault.settings.ai_false("---\nAI: False\n---\n")
+    assert vault.settings.ai_false("---\nai: \"false\"\n---\n")
+    assert !vault.settings.ai_false("---\nai: true\n---\n")
+    assert !vault.settings.ai_false("ai: false\nbody")
+    assert vault.settings.excluded(".git/a.md", "x", [])
+    assert vault.settings.excluded("Work/Plan.md", "x", ["work"])
+    assert vault.settings.excluded("Plan.md", text, [])
+    assert !vault.settings.excluded("Plan.md", "---\nai: true\n---\n", ["work"])
+    let one = vault.settings.VaultAi { read: true, excluded: [] }
+    one.excluded.push("Work\\Notes/")
+    one.excluded.push("Private")
+    let encoded = vault.settings.encode_vault(one)
+    let decoded = vault.settings.decode_vault(encoded)
+    assert decoded.read && decoded.excluded.len() == 2 && decoded.excluded[0] == "Work/Notes"
+    let raw = "{\"read\":true,\"excluded\":[\"/abs\",\" Work/Notes/ \",\"work/notes\",\"..\",\"Good\"]}"
+    let cleaned = vault.settings.decode_vault(raw)
+    assert cleaned.read && cleaned.excluded.len() == 2
+    assert cleaned.excluded[0] == "Work/Notes" && cleaned.excluded[1] == "Good"
+    for bad in ["not json", "", "{\"read\":\"yes\"}"] {
+        let off = vault.settings.decode_vault(bad)
+        assert !off.read && off.excluded.is_empty()
+    }
+}
+
+test "AI files stay outside the vault and survive a restart" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.path.join(tmp.path(), "Vault")
+        let settings_file = std.path.join(tmp.path(), "config/ai.json")
+        let s = vault.settings.Settings { provider: .Some(.Bf16), bf16_model: "custom/model", openai_model: "gpt-custom", ollama_model: "llama-custom" }
+        assert vault.work.settings_to_file(settings_file, s)
+        let raw = get(tmp.path(), "config/ai.json")?
+        assert raw.contains("\"provider\":\"bf16\"") && !raw.contains("key")
+        assert !raw.contains("sk-")
+        assert vault.work.settings_from_file(settings_file) == s
+        assert vault.work.settings_from_file(std.path.join(tmp.path(), "missing.json")) == vault.settings.Settings {}
+
+        let vault_file = std.path.join(tmp.path(), "config/vault-ai.json")
+        let allowed = vault.settings.VaultAi { read: true, excluded: [] }
+        allowed.excluded.push("Work/Notes")
+        allowed.excluded.push("Private")
+        assert vault.work.vault_to_file(vault_file, allowed)
+        assert !vault_file.starts_with(root)
+        let vraw = get(tmp.path(), "config/vault-ai.json")?
+        assert vraw.contains("\"read\":true") && !vraw.contains("key")
+        assert vault.work.vault_from_file(vault_file) == allowed
+        assert vault.work.vault_from_file(std.path.join(tmp.path(), "missing2.json")) == vault.settings.VaultAi {}
+
+        let auto = vault.work.vault_ai_file(root)
+        assert !auto.is_empty() && !auto.starts_with(root) && auto.ends_with(".json")
+        let settings_auto = vault.work.ai_settings_file()
+        assert settings_auto.is_empty() || !settings_auto.starts_with(root)
+
+        put(tmp.path(), "config/ai.json", "broken")?
+        put(tmp.path(), "config/vault-ai.json", "broken")?
+        assert vault.work.settings_from_file(settings_file) == vault.settings.Settings {}
+        let off = vault.work.vault_from_file(vault_file)
+        assert !off.read && off.excluded.is_empty()
+    }
+}
+
+test "the settings rows follow the chosen provider and keep the notice last" {
+    let p = vault.chat.Panel.new()
+    let none = vault.settings.Settings {}
+    let rows = vault.chat.setting_rows(p, none, vault.settings.VaultAi {})
+    assert rows.len() >= 8
+    assert rows[0] == .Heading { text: "Provider" }
+    assert rows[1] == .Providers
+    assert rows[2] == .NoProvider
+    assert rows.contains(.VaultScope) && rows.contains(.VaultRead) && rows.contains(.VaultHint)
+    assert rows.contains(.ExcludeInput) && rows.contains(.ExcludeHint)
+    assert !rows.contains(.Model) && !rows.contains(.Load) && !rows.contains(.Key)
+
+    let bf16 = vault.settings.Settings { provider: .Some(.Bf16), bf16_model: "model-b" }
+    let allowed = vault.settings.VaultAi { excluded: [] }
+    allowed.excluded.push("Work")
+    p.models_for = .Some(.Bf16)
+    p.models.push("model-a")
+    p.models.push("model-b")
+    p.notice = "Key saved."
+    let rows2 = vault.chat.setting_rows(p, bf16, allowed)
+    assert rows2.contains(.Model) && rows2.contains(.Load) && rows2.contains(.Key)
+    assert !rows2.contains(.NoProvider) && !rows2.contains(.ExcludeHint)
+    let saw_chosen = false
+    let saw_other = false
+    let saw_item = false
+    for row in rows2 {
+        match row {
+            .ModelItem { at: _, name, chosen } => {
+                saw_item = true
+                if name == "model-b" && chosen { saw_chosen = true }
+                if name == "model-a" && !chosen { saw_other = true }
+            }
+            .ExcludeItem { at: _, path } => assert path == "Work"
+            _ => {}
+        }
+    }
+    assert saw_item && saw_chosen && saw_other
+    assert rows2[rows2.len() - 1] == .Notice { text: "Key saved." }
+
+    p.loading_models = true
+    let rows3 = vault.chat.setting_rows(p, bf16, vault.settings.VaultAi {})
+    let loading_row = false
+    for row in rows3 {
+        match row {
+            .LoadStatus { text: _, bad } => if !bad { loading_row = true }
+            _ => {}
+        }
+    }
+    assert loading_row
+
+    p.loading_models = false
+    p.models_error = "Access denied. Check the API key."
+    let rows4 = vault.chat.setting_rows(p, bf16, vault.settings.VaultAi {})
+    assert rows4.contains(.LoadStatus { text: "Access denied. Check the API key.", bad: true })
+
+    p.models_error = ""
+    p.notice = ""
+    let ollama = vault.settings.Settings { provider: .Some(.Ollama) }
+    let rows5 = vault.chat.setting_rows(p, ollama, vault.settings.VaultAi {})
+    assert rows5.contains(.Model) && rows5.contains(.Load) && !rows5.contains(.Key)
+    p.toggle_settings()
+    assert p.settings
+    p.settings_y = 40.0
+    p.excluded_draft = "Work"
+    p.notice = "notice"
+    p.toggle_settings()
+    assert !p.settings && p.settings_y == 0.0 && p.excluded_draft.is_empty() && p.notice.is_empty()
+}
+
+test "models load only on request, once at a time and with one retry" {
+    let p = vault.chat.Panel.new()
+    p.load_models(.Bf16)
+    assert p.loading_models && p.busy()
+    p.load_models(.OpenAI)
+    p.open = true
+    p.active.draft = "hi"
+    p.submit()
+    assert !p.waiting
+    p.finish_models(200, "{\"data\":[{\"id\":\"model-a\"},{\"id\":\"model-b\"}]}")
+    assert !p.loading_models && !p.busy()
+    assert p.models.len() == 2 && p.models[0] == "model-a" && p.models[1] == "model-b"
+    assert p.models_for is .Some(.Bf16) && p.models_error.is_empty()
+
+    p.load_models(.OpenAI)
+    assert p.models.is_empty() && p.models_for is .None
+    p.finish_models(401, "")
+    assert !p.loading_models && p.models_error == vault.ai.error_text(401, .OpenAI)
+    assert p.models_for is .None
+
+    p.load_models(.Bf16)
+    p.finish_models(429, "")
+    assert p.loading_models && p.busy() && p.models_error.is_empty()
+    p.finish_models(429, "")
+    assert !p.loading_models && p.models_error == vault.ai.error_text(429, .Bf16)
+
+    p.load_models(.Bf16)
+    p.finish_models(529, "")
+    assert p.loading_models && p.models_error.is_empty()
+    p.finish_models(200, "{\"data\":[{\"id\":\"after-retry\"}]}")
+    assert !p.loading_models && p.models.len() == 1 && p.models[0] == "after-retry"
+
+    p.load_models(.Bf16)
+    p.finish_models(200, "not json")
+    assert !p.loading_models && p.models_error == "Invalid reply from the service."
+
+    p.load_models(.Bf16)
+    p.finish_models(200, "{\"data\":[]}")
+    assert !p.loading_models && p.models.is_empty() && p.models_error == "The service listed no models."
+
+    let idle = vault.chat.Panel.new()
+    idle.finish_models(200, "{\"data\":[{\"id\":\"late\"}]}")
+    assert idle.models.is_empty()
+}
+
+test "loading models without a key asks for one and resets cleanly" {
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory, vault.ai.Transport } {
+        let p = vault.chat.Panel.new()
+        p.load_models(.Bf16)
+        assert p.poll()
+        assert !p.loading_models && !p.busy()
+        assert p.models_error == vault.keys.absent_text(.Bf16)
+        assert !p.poll()
+        p.reset()
+        assert !p.loading_models && p.models_error.is_empty() && p.notice.is_empty()
+    }
+}
+
+test "pasting a key without clipboard text tells the user and stores nothing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let s = vault.app.State.new()
+        let cmds = ui.Cmds<vault.app.Msg>.new()
+        vault.app.update(mut s, .AiPasteKey { provider: .Bf16 }, mut cmds)
+        assert vault.work.run(mut s, 0)
+        assert s.chat.notice == "The clipboard has no text." && s.jobs.is_empty()
+        assert !s.keys.get(.Bf16).present
+        assert ui.desktop.MemoryCredentialCtrl.count() == 0
+    }
+}
+
+test "settings messages update state and queue their own saving jobs" {
+    let s = vault.app.State.new()
+    let cmds = ui.Cmds<vault.app.Msg>.new()
+    vault.app.update(mut s, .ChatSettings, mut cmds)
+    assert s.chat.settings
+    vault.app.update(mut s, .ChatSettings, mut cmds)
+    assert !s.chat.settings
+
+    vault.app.update(mut s, .AiProvider { provider: .Bf16 }, mut cmds)
+    assert s.ai.is_chosen(.Bf16) && s.jobs.contains(.AiSettings)
+    s.jobs.clear()
+    vault.app.update(mut s, .AiProvider { provider: .Bf16 }, mut cmds)
+    assert s.ai.provider is .None && s.jobs.contains(.AiSettings)
+    s.jobs.clear()
+    vault.app.update(mut s, .AiProvider { provider: .OpenAI }, mut cmds)
+    assert s.ai.is_chosen(.OpenAI)
+    s.jobs.clear()
+    vault.app.update(mut s, .AiModel { text: "  my-model  " }, mut cmds)
+    assert s.ai.openai_model == "my-model" && s.jobs.contains(.AiSettings)
+    s.jobs.clear()
+
+    vault.app.update(mut s, .AiVaultRead { read: true }, mut cmds)
+    assert s.ai_vault.read && s.jobs.contains(.AiVault)
+    s.jobs.clear()
+    vault.app.update(mut s, .AiVaultRead { read: true }, mut cmds)
+    assert s.jobs.is_empty()
+
+    vault.app.update(mut s, .AiExcludedDraft { text: "Work\\Notes/" }, mut cmds)
+    assert s.chat.excluded_draft == "Work\\Notes/"
+    vault.app.update(mut s, .AiExcludeAdd, mut cmds)
+    assert s.ai_vault.excluded.len() == 1 && s.ai_vault.excluded[0] == "Work/Notes"
+    assert s.chat.excluded_draft.is_empty() && s.chat.notice == "Folder excluded."
+    assert s.jobs.contains(.AiVault)
+    s.jobs.clear()
+    vault.app.update(mut s, .AiExcludedDraft { text: "work/notes" }, mut cmds)
+    vault.app.update(mut s, .AiExcludeAdd, mut cmds)
+    assert s.chat.notice == "That folder is already excluded." && s.jobs.is_empty() && s.ai_vault.excluded.len() == 1
+    vault.app.update(mut s, .AiExcludedDraft { text: "/bad" }, mut cmds)
+    vault.app.update(mut s, .AiExcludeAdd, mut cmds)
+    assert s.chat.notice == "Write a folder inside this vault." && s.jobs.is_empty()
+    vault.app.update(mut s, .AiExcludeRemove { path: "work/notes" }, mut cmds)
+    assert s.ai_vault.excluded.is_empty() && s.chat.notice == "Folder included again."
+    assert s.jobs.contains(.AiVault)
+    s.jobs.clear()
+
+    vault.app.update(mut s, .AiLoadModels, mut cmds)
+    assert s.chat.loading_models && s.chat.busy()
+    vault.app.update(mut s, .AiModel { text: "ignored" }, mut cmds)
+    assert s.ai.openai_model == "my-model" && !s.jobs.contains(.AiSettings)
+    vault.app.update(mut s, .AiProvider { provider: .Bf16 }, mut cmds)
+    assert s.ai.is_chosen(.OpenAI)
+    vault.app.update(mut s, .AiPasteKey { provider: .OpenAI }, mut cmds)
+    vault.app.update(mut s, .AiRemoveKey { provider: .OpenAI }, mut cmds)
+    assert !s.jobs.contains(.AiPasteKey { provider: .OpenAI }) && !s.jobs.contains(.AiRemoveKey { provider: .OpenAI })
+    s.chat.reset()
+    vault.app.update(mut s, .AiPasteKey { provider: .OpenAI }, mut cmds)
+    assert s.jobs.contains(.AiPasteKey { provider: .OpenAI })
+    vault.app.update(mut s, .AiRemoveKey { provider: .OpenAI }, mut cmds)
+    assert s.jobs.contains(.AiRemoveKey { provider: .OpenAI })
+}

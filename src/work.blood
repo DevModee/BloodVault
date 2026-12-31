@@ -73,6 +73,110 @@ priv fn kept(root: str) -> str needs { std.sys.Fs, std.sys.Env } {
     std.text.from_utf8_lossy(data.view_of())
 }
 
+/// Folder where BloodVault keeps its own settings, outside every vault.
+priv fn app_dir() -> str needs { std.sys.Env } {
+    let dir = std.sys.config_dir() ?? ""
+    if dir.is_empty() { "" } else { std.path.join(dir, "BloodVault") }
+}
+
+pub fn ai_settings_file() -> str needs { std.sys.Env } {
+    let dir = app_dir()
+    if dir.is_empty() { "" } else { std.path.join(dir, "ai.json") }
+}
+
+/// One file per vault, named after a hash of its folder.
+pub fn vault_ai_file(root: str) -> str needs { std.sys.Env } {
+    let dir = app_dir()
+    if dir.is_empty() || root.is_empty() { return "" }
+    std.path.join(dir, "ai-${std.hash.xxh64(root, 0)}.json")
+}
+
+pub fn settings_from_file(file: str) -> vault.settings.Settings needs { std.sys.Fs } {
+    if file.is_empty() { return vault.settings.Settings {} }
+    let data = std.sys.Fs.read_regular_bounded(file, 8192) catch { std.sys.IoError { .. } => return vault.settings.Settings {} }
+    vault.settings.decode_settings(std.text.from_utf8_lossy(data.view_of()))
+}
+
+pub fn settings_to_file(file: str, s: vault.settings.Settings) -> bool needs { std.sys.Fs } {
+    if file.is_empty() { return false }
+    let text = vault.settings.encode_settings(s)
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "")?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+pub fn ai_settings_kept() -> vault.settings.Settings needs { std.sys.Fs, std.sys.Env } {
+    settings_from_file(ai_settings_file())
+}
+
+pub fn keep_ai_settings(s: vault.settings.Settings) -> bool needs { std.sys.Fs, std.sys.Env } {
+    settings_to_file(ai_settings_file(), s)
+}
+
+pub fn vault_from_file(file: str) -> vault.settings.VaultAi needs { std.sys.Fs } {
+    if file.is_empty() { return vault.settings.VaultAi {} }
+    let data = std.sys.Fs.read_regular_bounded(file, 32768) catch { std.sys.IoError { .. } => return vault.settings.VaultAi {} }
+    vault.settings.decode_vault(std.text.from_utf8_lossy(data.view_of()))
+}
+
+pub fn vault_to_file(file: str, v: vault.settings.VaultAi) -> bool needs { std.sys.Fs } {
+    if file.is_empty() { return false }
+    let text = vault.settings.encode_vault(v)
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "")?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    ok
+}
+
+pub fn vault_ai_kept(root: str) -> vault.settings.VaultAi needs { std.sys.Fs, std.sys.Env } {
+    vault_from_file(vault_ai_file(root))
+}
+
+pub fn keep_vault_ai(root: str, v: vault.settings.VaultAi) -> bool needs { std.sys.Fs, std.sys.Env } {
+    vault_to_file(vault_ai_file(root), v)
+}
+
+/// Reads the AI settings and which keys are stored. Only says whether a key is there.
+pub fn load_ai(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Env, ui.desktop.CredentialHost } {
+    s.ai = ai_settings_kept()
+    let notice = ""
+    let (bf16, bf16_err) = vault.keys.info_or(vault.ai.Provider.Bf16)
+    s.keys.set(vault.ai.Provider.Bf16, move bf16)
+    if !bf16_err.is_empty() { notice = move bf16_err }
+    let (openai, openai_err) = vault.keys.info_or(vault.ai.Provider.OpenAI)
+    s.keys.set(vault.ai.Provider.OpenAI, move openai)
+    if notice.is_empty() && !openai_err.is_empty() { notice = move openai_err }
+    if !notice.is_empty() {
+        s.chat.notice = notice.clone()
+        s.say(move notice, true)
+    }
+}
+
+priv fn paste_key(mut s: vault.app.State, provider: vault.ai.Provider, host: u64) needs { std.sys.Env, ui.WindowHost, ui.desktop.CredentialHost } {
+    s.chat.notice = ""
+    let raw = match ui.engine.host_clipboard_read(host) {
+        .Some(text) => text
+        .None => { s.chat.notice = "The clipboard has no text."; return }
+    }
+    let key = vault.keys.clean(raw) ?? { s.chat.notice = "That does not look like a key."; return }
+    vault.keys.save(provider, key) catch { e => { s.chat.notice = vault.keys.save_error(e); return } }
+    let info = vault.keys.info(provider) catch { e => { s.chat.notice = vault.keys.read_error(e); return } }
+    s.keys.set(provider, move info)
+    s.chat.notice = "Key saved."
+}
+
+priv fn remove_key(mut s: vault.app.State, provider: vault.ai.Provider) needs { ui.WindowHost, ui.desktop.CredentialHost } {
+    s.chat.notice = ""
+    vault.keys.remove(provider) catch { e => { s.chat.notice = vault.keys.remove_error(e); return } }
+    s.keys.set(provider, vault.keys.Info {})
+    s.chat.notice = "Key removed."
+}
+
 priv fn theme_file() -> str needs { std.sys.Env } {
     let dir = std.sys.config_dir() ?? ""
     if dir.is_empty() { return "" }
@@ -372,7 +476,7 @@ pub fn restore(mut s: vault.app.State, session: str) needs { std.sys.Fs, std.sys
 }
 
 /// Runs every queued job. Returns whether there were any.
-pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
+pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, vault.plugins.Js } {
     for slot in std.mem.replace(mut s.dropped, []) { let _ = ui.WindowHost.release_image(host, slot) }
     if clock(mut s) is .Some(now) {
         s.now = .Some(now)
@@ -390,9 +494,19 @@ pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sy
     true
 }
 
-priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
+priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, vault.plugins.Js } {
     match job {
         .Toggle(id) => toggle_plugin(mut s, id)
+        .AiSettings => if !keep_ai_settings(s.ai) {
+            s.chat.notice = "AI settings could not be saved."
+            s.say("AI settings could not be saved", true)
+        }
+        .AiVault => if !keep_vault_ai(s.root, s.ai_vault) {
+            s.chat.notice = "Vault permissions could not be saved."
+            s.say("Vault permissions could not be saved", true)
+        }
+        .AiPasteKey { provider } => paste_key(mut s, provider, host)
+        .AiRemoveKey { provider } => remove_key(mut s, provider)
         .Theme => keep_theme(s.light)
         .Star(reply) => star(mut s, reply)
         .Plugin { id, command } => run_plugin(mut s, id, command)
@@ -835,6 +949,7 @@ priv fn load(mut s: vault.app.State, root: str) needs { std.sys.Fs, std.sys.Env,
     s.editorial = vault.disk.setting(root, ".obsidian/appearance.json").contains("\"aeros-editorial\"")
     s.setup = settings(root)
     s.loaded(root, got)
+    s.ai_vault = vault_ai_kept(root)
     find_plugins(mut s)
     if !known {
         let _ = vault.history.list(root, "", vault.history.slot())
