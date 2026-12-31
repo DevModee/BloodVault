@@ -1,0 +1,44 @@
+namespace vault.yaml.tests
+
+test "nested maps and lists keep their shape" {
+    let n = vault.yaml.parse("filters:\n  or:\n    - file.hasTag(\"tag\")\n    - and:\n        - 'a != \"b\"'\n        - c\nviews:\n  - type: table # shown first\n    name: \"My table\"\n    order:\n    - file.name\n    - note.age\n  - type: list\n") ?? vault.yaml.Node {}
+    assert n.keys == ["filters", "views"]
+    let any = (n.get("filters") ?? vault.yaml.Node {}).get("or") ?? vault.yaml.Node {}
+    assert any.items.len() == 2
+    assert any.items[0].text == "file.hasTag(\"tag\")"
+    let all = any.items[1].get("and") ?? vault.yaml.Node {}
+    assert all.items[0].text == "a != \"b\""
+    let views = n.get("views") ?? vault.yaml.Node {}
+    assert views.items.len() == 2
+    assert views.items[0].word("type") == "table"
+    assert views.items[0].word("name") == "My table"
+    let order = views.items[0].get("order") ?? vault.yaml.Node {}
+    assert order.items.len() == 2 && order.items[1].text == "note.age"
+}
+
+test "quotes, short lists, text blocks and comments" {
+    let n = vault.yaml.parse("# top\na: 'it''s'\nb: \"x\\\"y\"\nc: [one, \"two, three\", 4]\nd: |\n  first\n    second\ne: plain # note\nf: a#b\ng:\n") ?? vault.yaml.Node {}
+    assert n.word("a") == "it's"
+    assert n.word("b") == "x\"y"
+    let c = n.get("c") ?? vault.yaml.Node {}
+    assert c.items.len() == 3 && c.items[1].text == "two, three"
+    assert n.word("d") == "first\n  second"
+    assert n.word("e") == "plain"
+    assert n.word("f") == "a#b"
+    assert n.word("g") == ""
+}
+
+test "a shape that cannot be read gives nothing instead of part of it" {
+    for bad in ["a:\n\t- b", "a: b\n   c: d\n  e: f", "- a\n  b: c\n d"] { assert vault.yaml.parse(bad) is .None }
+    let deep = ""
+    for i in 0..200 { deep.push("${" ".repeat(i)}a:\n") }
+    assert vault.yaml.parse(deep) is .None
+}
+
+test "frontmatter is read as a map" {
+    let n = vault.yaml.front("---\r\nstatus: done\r\ntags:\r\n  - a\r\n  - b\r\n---\r\nBody: no\r\n")
+    assert n.keys == ["status", "tags"]
+    assert (n.get("tags") ?? vault.yaml.Node {}).items.len() == 2
+    assert vault.yaml.front("Body: no\n").keys.is_empty()
+    assert vault.yaml.front("---\n---\nBody").keys.is_empty()
+}

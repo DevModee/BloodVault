@@ -1,0 +1,252 @@
+/// The part of YAML that `.base` files and frontmatter use: nested maps and lists, quoted
+/// text, `[a, b]` and text blocks. Anchors, tags and `{a: b}` are left as plain text.
+namespace vault.yaml
+
+pub enum Kind { Scalar, Map, List }
+
+pub struct Node {
+    pub kind: Kind = .Scalar
+    pub text: str = ""
+    pub quoted: bool = false
+    /// Names of a map, parallel to `items`.
+    pub keys: Vec<str> = []
+    pub items: Vec<Node> = []
+}
+
+priv struct Row { indent: u64, text: str, raw: str }
+
+priv const DEPTH: u64 = 24
+
+/// The value under `key`, when this is a map that has it.
+pub fn Node.get(n: Node, key: str) -> Option<Node> {
+    for i in 0..n.keys.len() { if n.keys[i] == key { return .Some(n.items[i].clone()) } }
+    .None
+}
+
+/// The text under `key`, or nothing.
+pub fn Node.word(n: Node, key: str) -> str {
+    for i in 0..n.keys.len() { if n.keys[i] == key { return n.items[i].text.clone() } }
+    ""
+}
+
+/// Where the text that starts at `from` ends once a trailing comment is left out.
+priv fn uncommented(s: str) -> str {
+    let quote: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote && !(quote == '"' && i > 0 && s.byte(i - 1) == '\\') { quote = 0 }
+        } else if (c == '"' || c == '\'') && (i == 0 || " [,:-".contains(s[i - 1..i])) { quote = c }
+        else if c == '#' && (i == 0 || s.byte(i - 1) == ' ') { return s[0..i].trim() }
+    }
+    s.trim()
+}
+
+priv fn rows(text: str) -> Option<Vec<Row>> {
+    let out: Vec<Row> = []
+    for line in text.lines() {
+        let raw = std.text.trim_end(line)
+        let indent: u64 = 0
+        while indent < raw.len() && raw.byte(indent) == ' ' { indent += 1 }
+        if indent < raw.len() && raw.byte(indent) == '\t' { return .None }
+        out.push(Row { indent, text: uncommented(raw[indent..raw.len()].clone()), raw: raw.clone() })
+    }
+    .Some(move out)
+}
+
+/// The end of the quoted text that opens at 0, past its closing quote. 0 when it never closes.
+priv fn quoted_end(s: str) -> u64 {
+    let q = s.byte(0)
+    let i: u64 = 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if q == '"' && c == '\\' { i += 2; continue }
+        if c == q {
+            if q == '\'' && i + 1 < s.len() && s.byte(i + 1) == '\'' { i += 2; continue }
+            return i + 1
+        }
+        i += 1
+    }
+    0
+}
+
+priv fn is_quote(s: str) -> bool { s.starts_with("\"") || s.starts_with("'") }
+
+/// The colon that ends a key, when `s` is `key: value` or `key:`.
+priv fn colon(s: str) -> Option<u64> {
+    let i: u64 = 0
+    if is_quote(s) {
+        i = quoted_end(s)
+        if i == 0 { return .None }
+        while i < s.len() && s.byte(i) == ' ' { i += 1 }
+        return if i < s.len() && s.byte(i) == ':' { .Some(i) } else { .None }
+    }
+    while i < s.len() {
+        if s.byte(i) == ':' && (i + 1 == s.len() || s.byte(i + 1) == ' ') { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn unquoted(s: str) -> str {
+    let inner: str = s[1..s.len() - 1].clone()
+    if s.starts_with("'") { return inner.replace("''", "'") }
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < inner.len() {
+        if inner.byte(i) != '\\' { i += 1; continue }
+        out.push(inner[from..i])
+        let c = inner.byte(i + 1)
+        if c == 'n' { out.push("\n"); from = i + 2 }
+        else if c == 't' { out.push("\t"); from = i + 2 }
+        else { from = i + 1 }
+        i += 2
+    }
+    out.push(inner[from..inner.len()])
+    out
+}
+
+/// Splits the inside of `[a, "b, c"]` at the commas that separate items.
+priv fn parts(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quote != 0 { if c == quote { quote = 0 }; continue }
+        if c == '"' || c == '\'' { quote = c }
+        else if c == '[' || c == '{' || c == '(' { depth += 1 }
+        else if (c == ']' || c == '}' || c == ')') && depth > 0 { depth -= 1 }
+        else if c == ',' && depth == 0 { out.push(s[from..i].trim()); from = i + 1 }
+    }
+    let last = s[from..s.len()].trim()
+    if !last.is_empty() { out.push(move last) }
+    out
+}
+
+pub fn scalar(s: str) -> Node {
+    if s.len() >= 2 && is_quote(s) && quoted_end(s) == s.len() { return Node { text: unquoted(s), quoted: true } }
+    if s == "{}" { return Node { kind: .Map } }
+    if s.len() >= 2 && s.starts_with("[") && s.ends_with("]") && !s.starts_with("[[") {
+        let out = Node { kind: .List }
+        for part in parts(s[1..s.len() - 1].clone()) { out.items.push(scalar(part)) }
+        return out
+    }
+    Node { text: s.clone() }
+}
+
+priv fn is_item(s: str) -> bool { s == "-" || s.starts_with("- ") }
+
+priv fn skip(all: Vec<Row>, mut at: u64) { while at < all.len() && all[at].text.is_empty() { at += 1 } }
+
+/// Joins the lines under `key: |`, deeper than `indent`.
+priv fn block_text(all: Vec<Row>, mut at: u64, indent: u64, folded: bool) -> Node {
+    let out = ""
+    let inner: u64 = 0
+    while at < all.len() {
+        let blank = all[at].raw.trim().is_empty()
+        if !blank && all[at].indent <= indent { break }
+        if inner == 0 && !blank { inner = all[at].indent }
+        if !out.is_empty() { out.push(if folded { " " } else { "\n" }) }
+        if !blank { out.push(all[at].raw[std.num.min(inner, all[at].indent)..all[at].raw.len()]) }
+        at += 1
+    }
+    Node { text: out.trim(), quoted: true }
+}
+
+/// What follows a key or a dash: text on the same line, or the deeper lines below.
+priv fn value(mut all: Vec<Row>, mut at: u64, indent: u64, rest: str, listed: bool, depth: u64) -> Option<Node> {
+    if !rest.is_empty() {
+        let mark = rest.byte(0)
+        if (mark == '|' || mark == '>') && rest.len() <= 2 { return .Some(block_text(all, mut at, indent, mark == '>')) }
+        // Plain text may go on in deeper lines.
+        let whole = rest.clone()
+        if !is_quote(rest) && !rest.starts_with("[") {
+            while at < all.len() && !all[at].text.is_empty() && all[at].indent > indent {
+                if colon(all[at].text) is .Some(_) { return .None }
+                whole.push(" ${all[at].text}")
+                at += 1
+            }
+        } else if rest.starts_with("[") && !rest.ends_with("]") {
+            while at < all.len() && !whole.ends_with("]") { whole.push(" ${all[at].text}"); at += 1 }
+        }
+        return .Some(scalar(whole))
+    }
+    skip(all, mut at)
+    if at < all.len() && (all[at].indent > indent || (listed && all[at].indent == indent && is_item(all[at].text))) {
+        return block(mut all, mut at, depth + 1)
+    }
+    .Some(Node {})
+}
+
+priv fn block(mut all: Vec<Row>, mut at: u64, depth: u64) -> Option<Node> {
+    if depth > DEPTH { return .None }
+    skip(all, mut at)
+    if at >= all.len() { return .Some(Node {}) }
+    let indent = all[at].indent
+    if is_item(all[at].text) {
+        let out = Node { kind: .List }
+        loop {
+            skip(all, mut at)
+            if at >= all.len() || all[at].indent != indent || !is_item(all[at].text) { break }
+            let line: str = all[at].text.clone()
+            let rest: str = if line.len() > 1 { line[1..line.len()].trim() } else { "" }
+            if !rest.is_empty() && (is_item(rest) || colon(rest) is .Some(_)) {
+                // `- key: value` opens a map whose first line shares the row of the dash.
+                all[at].indent = indent + line.len() - rest.len()
+                all[at].text = move rest
+                out.items.push(block(mut all, mut at, depth + 1)?)
+            } else {
+                at += 1
+                out.items.push(value(mut all, mut at, indent, rest, false, depth)?)
+            }
+        }
+        if at < all.len() && all[at].indent > indent { return .None }
+        return .Some(move out)
+    }
+    if colon(all[at].text) is .None {
+        let text: str = all[at].text.clone()
+        at += 1
+        return .Some(scalar(text))
+    }
+    let out = Node { kind: .Map }
+    loop {
+        skip(all, mut at)
+        if at >= all.len() || all[at].indent != indent { break }
+        let line: str = all[at].text.clone()
+        let cut = colon(line)?
+        let key: str = line[0..cut].trim()
+        if key.len() >= 2 && is_quote(key) { key = unquoted(key) }
+        let rest: str = line[cut + 1..line.len()].trim()
+        at += 1
+        let got = value(mut all, mut at, indent, rest, true, depth)?
+        out.keys.push(move key)
+        out.items.push(move got)
+    }
+    if at < all.len() && all[at].indent > indent { return .None }
+    .Some(move out)
+}
+
+/// Reads the whole text, or gives nothing when its shape is not one this module knows.
+pub fn parse(text: str) -> Option<Node> {
+    let all = rows(text)?
+    let at: u64 = 0
+    let out = block(mut all, mut at, 0)?
+    skip(all, mut at)
+    if at < all.len() { return .None }
+    .Some(move out)
+}
+
+/// The frontmatter of a note as a map. A note without it, or with a shape that cannot be read,
+/// has an empty one.
+pub fn front(text: str) -> Node {
+    let stop = vault.scan.body_start(text)
+    let from = std.bytes.find_byte(text, 0, text.len(), '\n') + 1
+    if stop <= from { return Node { kind: .Map } }
+    let inner = std.text.trim_end(text[from..stop])
+    let end = std.text.rfind(inner, "\n") ?? 0
+    let got = parse(inner[0..end].clone()) ?? Node { kind: .Map }
+    if got.kind is .Map { got } else { Node { kind: .Map } }
+}
