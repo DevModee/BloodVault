@@ -2129,6 +2129,15 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     v.text("text", "$path and everything inside it will move to .trash.", text)
                     buttons(th, mut v, "Move to trash", .Answer(.Delete), .None)
                 }
+                .Lift { name, error, source, from: _, to: _ } => {
+                    v.text("head", "Move the selection to a new note", head)
+                    let field = v.style(ui.Style { overlay: true, ..field_style(th) })
+                    v.field("name", "Name, with folders if you like", name, ui.FieldSpec { w: .Fill, h: fixed(36.0), style: field }, { move t => .Name(t) })
+                    v.on_key(.Enter, ui.Mods {}, .NameOk)
+                    v.on_key(.Escape, ui.Mods {}, .Escape)
+                    v.text("hint", if error.is_empty() { "${vault.path.stem(source)} keeps a link in its place." } else { error.clone() }, text)
+                    buttons(th, mut v, "Move", .NameOk, .None)
+                }
                 .Name { from, text: value, error } => {
                     v.text("head", if from is .Some(_) { "Rename note" } else { "New note" }, head)
                     let field = v.style(ui.Style { overlay: true, ..field_style(th) })

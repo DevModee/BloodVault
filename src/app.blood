@@ -135,6 +135,8 @@ pub enum Msg {
     TagEdit { tag: str }
     TagName { text: str }
     TagOk
+    /// Move the selected text to a note of its own.
+    Lift
     /// Turn a mention of the panel into a link.
     LinkMention { at: u64 }
     FolderName { text: str }
@@ -218,6 +220,8 @@ pub enum Job {
     Trash { path: str }
     FolderChange { old: str, name: str, remove: bool }
     TagChange { old: str, name: str }
+    /// Create `path` with the bytes `from..to` of the open note `source`, and link it there.
+    Lift { path: str, source: str, from: u64, to: u64 }
     /// Link the words `text` on `line` of `path` to the note `to`, if they are still there.
     LinkMention { path: str, line: u32, text: str, to: str }
     /// Flip the box on `line` of `path`, if it still says `text`.
@@ -257,6 +261,7 @@ pub enum Dialog {
     Folder { old: str, name: str, error: str }
     RemoveFolder { path: str }
     Tag { old: str, name: str, error: str }
+    Lift { name: str, error: str, source: str, from: u64, to: u64 }
     Name { from: Option<str>, text: str, error: str }
 }
 
@@ -1811,7 +1816,9 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.palette = .None
             s.dialog = .Delete(path)
         }
+        .Lift => s.lift(mut cmds)
         .Name(text) => {
+            if s.dialog is .Lift { name: _, error: _, source, from, to } { s.dialog = .Lift { name: text, error: "", source: source.clone(), from, to }; return }
             let from: Option<str> = match s.dialog { .Name { from, text: _, error: _ } => from.clone(), _ => return }
             s.dialog = .Name { from: move from, text, error: "" }
         }
@@ -1957,6 +1964,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("split", "Show the source next to the result", ""))
         out.push(("task", "Check or uncheck the task", "Ctrl+L"))
         out.push(("template", "Insert a template", "Ctrl+Shift+I"))
+        out.push(("lift", "Move the selection to a new note", ""))
         out.push(("find", "Find in this note", "Ctrl+F"))
         out.push(("replace", "Find and replace", "Ctrl+H"))
         out.push(("rename", "Rename or move this note", "F2"))
@@ -1999,6 +2007,7 @@ priv fn command_msg(id: str) -> Msg {
         "reopen" => .Reopen
         "theme" => .ToggleTheme
         "scripts" => .ToggleScripts
+        "lift" => .Lift
         "side" => .ToggleSide
         "info" => .ToggleInfo
         "reload" => .Rescan
@@ -2282,7 +2291,40 @@ pub fn State.new_name(s: State) -> Option<str> {
     vault.path.clean_note(q)
 }
 
+/// A name for a note that starts with `text`: its first line without marks.
+priv fn title_of(text: str) -> str {
+    for line in text.lines() {
+        let out = line.clone()
+        for mark in "# * _ ` [ ] < > : \" | ? \\ / = ~ ! ^".split(" ") { out = out.replace(mark, "") }
+        let name = out.trim()
+        while name.starts_with("- ") || name.starts_with("+ ") || name.starts_with(".") { name = name[1..name.len()].trim() }
+        if name.is_empty() { continue }
+        let cut = std.text.floor_char_boundary(name, std.num.min(name.len(), 60))
+        return name[0..cut].trim()
+    }
+    ""
+}
+
+priv fn State.lift(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.tabs.is_empty() || !(s.dialog is .None) { return }
+    let i = s.active
+    let path = s.active_path()
+    if s.tabs[i].read_only || vault.path.is_canvas(path) || vault.path.is_base(path) { s.say("Only text of a note can move to another", true); return }
+    let (a, z) = s.tabs[i].buf.selection()
+    if a == z || s.tabs[i].mode == .Read { s.say("Select the text to move in Edit or Split first"); return }
+    let dir = vault.path.folder(path)
+    let name = title_of(s.tabs[i].buf.text[a..z].clone())
+    s.palette = .None
+    s.dialog = .Lift { name: if dir.is_empty() { name } else { "$dir/$name" }, error: "", source: path, from: a, to: z }
+    cmds.focus(name_id())
+}
+
 priv fn State.name_ok(mut s: State) {
+    if s.dialog is .Lift { name, error: _, source, from, to } {
+        if vault.path.clean_note(name) is .Some(rel) { s.jobs.push(.Lift { path: rel, source: source.clone(), from, to }) }
+        else { s.name_error("Use a name inside the vault, without < > : \" | ? *") }
+        return
+    }
     let (from, text): (Option<str>, str) = match s.dialog { .Name { from, text, error: _ } => (from.clone(), text.clone()), _ => return }
     let rel = vault.path.clean_note(text) ?? ""
     if rel.is_empty() {
@@ -2298,6 +2340,7 @@ priv fn State.name_ok(mut s: State) {
 
 /// Shows `why` in the open name dialog, or in the status bar when there is none.
 pub fn State.name_error(mut s: State, why: str) {
+    if s.dialog is .Lift { name, error: _, source, from, to } { s.dialog = .Lift { name: name.clone(), error: why.clone(), source: source.clone(), from, to }; return }
     let (from, text): (Option<str>, str) = match s.dialog {
         .Name { from, text, error: _ } => (from.clone(), text.clone())
         _ => { s.say(why.clone(), true); return }

@@ -491,6 +491,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
             .Failed(why) => s.name_error(why)
             .Conflict => {}
         }
+        .Lift { path, source, from, to } => lift(mut s, path, source, from, to)
         .TagChange { old, name } => rename_tag(mut s, old, name)
         .LinkMention { path, line, text, to } => link_mention(mut s, path, line, text, to)
         .FolderChange { old, name, remove } => folder_change(mut s, old, name, remove)
@@ -1000,6 +1001,30 @@ priv fn tick(mut s: vault.app.State, path: str, line: u32, expect: str, done: bo
         learn(mut s, path, d.text)
         s.say("That task has changed. The list is up to date now", true)
     }
+}
+
+/// The new note is on disk before the text leaves the old one, so it is never in neither.
+priv fn lift(mut s: vault.app.State, path: str, source: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth } {
+    let i = s.tab_of(source) ?? { s.name_error("The note is no longer open"); return }
+    if to > s.tabs[i].buf.text.len() { s.name_error("The note has changed. Select the text again"); return }
+    let text = "${std.text.trim_end(s.tabs[i].buf.text[from..to])}\n"
+    match vault.disk.create(s.root, path, text) {
+        .Done(_) => {}
+        .Failed(why) => { s.name_error(why); return }
+        .Conflict => { s.name_error("There is a note with that name"); return }
+    }
+    s.dialog = .None
+    learn(mut s, path, text)
+    let name = vault.path.stem(path)
+    let link = "[[$name]]"
+    if s.ix.find_path(path) is .Some(id) { if s.ix.find_path(source) is .Some(at) { link = vault.mentions.link(s.ix, id, at, name, false) } }
+    s.tabs[i].buf.seal()
+    s.tabs[i].buf.replace(from, to, if s.tabs[i].buf.text[from..to].ends_with("\n") { "$link\n" } else { link })
+    s.tabs[i].buf.seal()
+    s.tabs[i].touch()
+    let _ = save(mut s, source, false, true)
+    s.grab = true
+    s.say("Moved to $name")
 }
 
 /// The mention on `line` that still reads `words`, as the text to put there and its place.

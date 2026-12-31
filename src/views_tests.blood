@@ -222,3 +222,35 @@ test "mentions without a link are listed and linked where they are" {
         assert s.loose.is_empty() && s.back_rows() == s.backs.len()
     }
 }
+
+test "the selection moves to a note of its own and leaves a link" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "work/Plan.md", "Top\n## Big: *idea*?\nDetails\nEnd\n")?
+        put(root, "work/Taken.md", "Mine\n")?
+        let s = start(root)?
+        send(mut s, .Open { path: "work/Plan.md", fresh: false, line: .None })
+        send(mut s, .Lift)
+        assert s.dialog is .None
+        send(mut s, .SetMode(.Split))
+        let i = s.active
+        s.tabs[i].buf.place(4, false)
+        s.tabs[i].buf.place(s.tabs[i].buf.text.find("End") ?? 0, true)
+        send(mut s, .Lift)
+        if s.dialog is .Lift { name, error: _, source: _, from: _, to: _ } { assert name == "work/Big idea" } else { assert false }
+        // A name that is taken changes neither note.
+        send(mut s, .Name("work/Taken"))
+        send(mut s, .NameOk)
+        assert s.dialog is .Lift && get(root, "work/Taken.md")? == "Mine\n"
+        assert get(root, "work/Plan.md")?.contains("Details")
+        send(mut s, .Name("work/Big idea"))
+        send(mut s, .NameOk)
+        assert s.dialog is .None && s.active_path() == "work/Plan.md"
+        assert get(root, "work/Plan.md")? == "Top\n[[Big idea]]\nEnd\n"
+        assert get(root, "work/Big idea.md")? == "## Big: *idea*?\nDetails\n"
+        send(mut s, .Edit(.Undo))
+        assert s.tabs[i].buf.text.contains("Details")
+    }
+}
