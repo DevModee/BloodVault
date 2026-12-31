@@ -1624,95 +1624,188 @@ priv fn typed(move e: ui.InputEvent, dragging: bool, listed: bool, shape: u8) ->
     }
 }
 
+priv fn model_label(s: vault.app.State) -> str {
+    if s.chat.mode == .Chat {
+        if s.chat.grok { return "Grok" }
+        return "Hermes"
+    }
+    if s.ai.provider is .Some(p) {
+        let name = match p {
+            .Bf16 => "bf16.ai"
+            .OpenAI => "OpenAI"
+            .Ollama => "Ollama"
+            .Grok => "xAI"
+            .Hermes => "Hermes"
+        }
+        let m = s.ai.model(p)
+        if m.is_empty() { return name }
+        return "$name / $m"
+    }
+    "No provider"
+}
+
+priv fn ask_line(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, kind: vault.agent.Kind, text: str, path: str, turn: u64, w: f32) {
+    let mid = vault.chat.LINE_H / 2.0
+    let inner = w - 40.0
+    match kind {
+        .User => put(mut v, "You", 18.0, mid, inner, 12.5, 2, th.muted)
+        .UserText => if !text.is_empty() { put(mut v, text.clone(), 18.0, mid, inner, 14.0, 0, th.soft) }
+        .Assistant => {
+            put(mut v, "Assistant", 18.0, mid, inner, 12.5, 2, th.link)
+            let answer = if turn < s.chat.ask.turns.len() { s.chat.ask.turns[turn].answer.clone() } else { "" }
+            if !answer.is_empty() { choice(th, mut v, "copy", "Copy", 52.0, 22.0, false, .AiCopy(answer)) }
+        }
+        .AssistantText => if !text.is_empty() { put(mut v, text.clone(), 18.0, mid, inner, 14.0, 0, th.text) }
+        .Ref => {
+            put(mut v, "Source", 18.0, mid, 64.0, 12.5, 2, th.muted)
+            let refw = std.num.min(w - 100.0, 240.0)
+            let label = fit(mut v, path.clone(), refw - 12.0, 12.0, 1)
+            choice(th, mut v, "ref", label, refw, 20.0, false, .Open { path: path.clone(), fresh: false, line: .None })
+        }
+        .Sent => put(mut v, text.clone(), 18.0, mid, inner, 12.0, 0, th.muted)
+        .Tokens => put(mut v, text.clone(), 18.0, mid, inner, 11.5, 0, th.muted)
+    }
+}
+
 priv fn chat(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     let w = s.panes().info
     let h = s.chat_h()
     let p = s.chat
     let t = p.active
-    let name = if p.grok { "Grok" } else { "Hermes" }
+    let ai = p.mode != .Chat
+    let head = s.chat_head()
+    let top_h = if p.settings { 52.0 } else { 44.0 }
+    let label = if ai { p.ask.label.clone() } else { t.label.clone() }
+    let draft = if ai { p.ask.draft.clone() } else { t.draft.clone() }
+    let busy_ai = p.ai_waiting
+    let waiting = if ai { busy_ai } else { p.waiting }
     let back = v.style(ui.Style { bg: .Some(rgb(th.back)), clip_children: true })
     v.col("chat", ui.Box { w: fixed(w), h: .Fill, style: back }) { mut v =>
         fill(mut v, 0.0, 0.0, 1.0, s.h, rgb(th.line))
-        v.row("providers", ui.Box { w: .Fill, h: fixed(52.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 3.0 }) { mut v =>
-            fill(mut v, 0.0, 51.0, w, 1.0, rgb(th.line))
-            if p.settings {
-                put(mut v, "AI settings", 12.0, 26.0, 120.0, 14.0, 2, th.text)
-                v.space()
-                choice(th, mut v, "back", "Back", 54.0, 28.0, false, .ChatSettings)
-            } else if p.waiting {
-                put(mut v, "Waiting for $name...", 18.0, 26.0, w - 64.0, 13.0, 2, th.soft)
-                v.space()
-            } else {
-                choice(th, mut v, "hermes", "Hermes", 64.0, 28.0, !p.grok, .ChatProvider(false))
-                choice(th, mut v, "grok", "Grok", 52.0, 28.0, p.grok, .ChatProvider(true))
-                choice(th, mut v, "new", "New chat", 74.0, 28.0, false, .ChatNew)
-                choice(th, mut v, "settings", "Settings", 62.0, 28.0, false, .ChatSettings)
-                v.space()
+        v.col("head", ui.Box { w: .Fill, h: fixed(head), gap: 0.0 }) { mut v =>
+            fill(mut v, 0.0, head - 1.0, w, 1.0, rgb(th.line))
+            v.row("providers", ui.Box { w: .Fill, h: fixed(top_h), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 3.0 }) { mut v =>
+                if p.settings {
+                    put(mut v, "AI settings", 12.0, 26.0, 120.0, 14.0, 2, th.text)
+                    v.space()
+                    choice(th, mut v, "back", "Back", 54.0, 28.0, false, .ChatSettings)
+                } else {
+                    choice(th, mut v, "ask", "Ask", 38.0, 28.0, p.mode == .Ask, .ChatMode(.Ask))
+                    choice(th, mut v, "agent", "Agent", 48.0, 28.0, p.mode == .Agent, .ChatMode(.Agent))
+                    choice(th, mut v, "chat", "Chat", 40.0, 28.0, p.mode == .Chat, .ChatMode(.Chat))
+                    let avail = std.num.max(w - 250.0, 0.0)
+                    let info = model_label(s)
+                    let shown = fit(mut v, info, avail, 12.0, 1)
+                    put(mut v, shown, 145.0, 22.0, avail, 12.0, 1, th.muted)
+                    v.space()
+                    choice(th, mut v, "settings", "Settings", 58.0, 28.0, false, .ChatSettings)
+                }
+                icon_button(th, mut v, "close", "Close chat", .Close, true, .ToggleChat)
             }
-            icon_button(th, mut v, "close", "Close chat", .Close, true, .ToggleChat)
+            if p.mode == .Chat && !p.settings {
+                v.row("chatbar", ui.Box { w: .Fill, h: fixed(40.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 3.0 }) { mut v =>
+                    if p.waiting {
+                        let name = if p.grok { "Grok" } else { "Hermes" }
+                        put(mut v, "Waiting for $name...", 8.0, 20.0, w - 36.0, 13.0, 2, th.soft)
+                        v.space()
+                    } else {
+                        choice(th, mut v, "hermes", "Hermes", 64.0, 28.0, !p.grok, .ChatProvider(false))
+                        choice(th, mut v, "grok", "Grok", 52.0, 28.0, p.grok, .ChatProvider(true))
+                        choice(th, mut v, "new", "New chat", 74.0, 28.0, false, .ChatNew)
+                        v.space()
+                    }
+                }
+            }
         }
         if p.settings {
             ai_settings(th, s, mut v)
         } else {
         let clip = v.style(ui.Style { clip_children: true })
         v.row("history", ui.Box { w: .Fill, h: fixed(h), style: clip }) { mut v =>
-            if t.lines.is_empty() {
-                let target = if p.grok { "Grok via the xAI API" } else { "Hermes on this computer" }
-                let note = if p.grok { "Messages and attachments go to xAI." } else { "Your agent can use its configured tools." }
-                put(mut v, target, 20.0, 34.0, w - 40.0, 16.0, 2, th.text)
-                put(mut v, note, 20.0, 65.0, w - 40.0, 13.0, 0, th.soft)
-                put(mut v, "Attach a note or selection to include it.", 20.0, 88.0, w - 40.0, 13.0, 0, th.soft)
-                put(mut v, "New chat clears this conversation locally.", 20.0, 111.0, w - 40.0, 13.0, 0, th.muted)
+            let count = if ai { p.ask.lines.len() } else { t.lines.len() }
+            if count == 0 {
+                if ai {
+                    let title = if p.mode == .Ask { "Ask about your notes" } else { "Work on your notes" }
+                    let hint = if s.ai_vault.read {
+                        if p.mode == .Ask { "Ask can search and read notes when it needs them." } else { "The agent changes notes in memory; you review every change." }
+                    } else if p.mode == .Ask { "Attach a note or selection to ask without vault access." } else { "Vault access is off in AI settings." }
+                    put(mut v, title, 20.0, 34.0, w - 40.0, 16.0, 2, th.text)
+                    put(mut v, hint, 20.0, 65.0, w - 40.0, 13.0, 0, th.soft)
+                    put(mut v, "Attach a note or selection to include it.", 20.0, 88.0, w - 40.0, 13.0, 0, th.soft)
+                    put(mut v, "New chat clears this conversation locally.", 20.0, 111.0, w - 40.0, 13.0, 0, th.muted)
+                } else {
+                    let target = if p.grok { "Grok via the xAI API" } else { "Hermes on this computer" }
+                    let note = if p.grok { "Messages and attachments go to xAI." } else { "Your agent can use its configured tools." }
+                    put(mut v, target, 20.0, 34.0, w - 40.0, 16.0, 2, th.text)
+                    put(mut v, note, 20.0, 65.0, w - 40.0, 13.0, 0, th.soft)
+                    put(mut v, "Attach a note or selection to include it.", 20.0, 88.0, w - 40.0, 13.0, 0, th.soft)
+                    put(mut v, "New chat clears this conversation locally.", 20.0, 111.0, w - 40.0, 13.0, 0, th.muted)
+                }
             }
-            let at = window_of(t.lines.len(), vault.chat.LINE_H, t.y, h)
+            let scroll_y = if ai { p.ask.y } else { t.y }
+            let at = window_of(count, vault.chat.LINE_H, scroll_y, h)
             v.list("list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
                 for i in at.first..at.end {
-                    let line = t.lines[i]
-                    let mine = line.message % 2 == 0
-                    v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.chat.LINE_H), align: .Center, justify: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
-                        if line.heading {
-                            put(mut v, if mine { "You" } else { name.clone() }, 20.0, 12.0, 100.0, 12.5, 2, if mine { th.muted } else { th.link })
-                            if !mine { choice(th, mut v, "copy", "Copy", 52.0, 22.0, false, .ChatCopy(line.message)) }
-                        } else if !line.text.is_empty() {
-                            put(mut v, line.text, 20.0, 12.0, w - 42.0, 14.0, 0, if mine { th.soft } else { th.text })
+                    if ai {
+                        let line = p.ask.lines[i]
+                        v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.chat.LINE_H), align: .Center, justify: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
+                            ask_line(th, s, mut v, line.kind, line.text.clone(), line.path.clone(), line.turn, w)
+                        }
+                    } else {
+                        let line = t.lines[i]
+                        let mine = line.message % 2 == 0
+                        let name = if p.grok { "Grok" } else { "Hermes" }
+                        v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.chat.LINE_H), align: .Center, justify: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
+                            if line.heading {
+                                put(mut v, if mine { "You" } else { name.clone() }, 20.0, 12.0, 100.0, 12.5, 2, if mine { th.muted } else { th.link })
+                                if !mine { choice(th, mut v, "copy", "Copy", 52.0, 22.0, false, .ChatCopy(line.message)) }
+                            } else if !line.text.is_empty() {
+                                put(mut v, line.text, 20.0, 12.0, w - 42.0, 14.0, 0, if mine { th.soft } else { th.text })
+                            }
                         }
                     }
                 }
             }
-            track(th, mut v, "scroll", .Chat, t.y, t.height(), h)
+            let total = if ai { p.ask.height() } else { t.height() }
+            track(th, mut v, "scroll", .Chat, scroll_y, total, h)
         }
         wheel(mut v, .Chat)
         v.row("context", ui.Box { w: .Fill, h: fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 4.0 }) { mut v =>
             fill(mut v, 0.0, 0.0, w, 1.0, rgb(th.line))
-            if !t.label.is_empty() {
-                let caption = fit(mut v, t.label, w - 72.0, 12.5, 1)
+            if !label.is_empty() {
+                let caption = fit(mut v, label.clone(), w - 72.0, 12.5, 1)
                 put(mut v, caption, 18.0, 20.0, w - 72.0, 12.5, 1, th.link)
                 v.space()
-                if !p.waiting { icon_button(th, mut v, "detach", "Remove attachment", .Close, true, .ChatDetach) }
-            } else if !p.waiting && !s.tabs.is_empty() {
+                if !waiting { icon_button(th, mut v, "detach", "Remove attachment", .Close, true, .ChatDetach) }
+            } else if !waiting && !s.tabs.is_empty() {
                 choice(th, mut v, "note", "+ Note", 68.0, 26.0, false, .ChatAttach(false))
                 choice(th, mut v, "selection", "+ Selection", 94.0, 26.0, false, .ChatAttach(true))
             } else { put(mut v, "No attachment", 18.0, 20.0, w - 36.0, 12.5, 0, th.muted) }
         }
         v.row("compose", ui.Box { w: .Fill, h: fixed(52.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 6.0 }) { mut v =>
-            if p.waiting {
-                let preview = fit(mut v, t.draft, w - 142.0, 13.5, 0)
+            if waiting {
+                let preview = fit(mut v, draft.clone(), w - 142.0, 13.5, 0)
                 put(mut v, preview, 18.0, 26.0, w - 142.0, 13.5, 0, th.soft)
                 v.space()
                 choice(th, mut v, "stop", "Stop waiting", 104.0, 32.0, true, .ChatStop)
             } else {
                 let style = v.style(ui.Style { bg: .Some(rgb(th.page)), ..field_style(th) })
-                v.field("message", "Message $name", t.draft, ui.FieldSpec { w: .Fill, h: fixed(38.0), style }, { move text => .ChatDraft(text) })
+                let hint = if ai {
+                    if p.mode == .Ask { "Ask about your notes" } else { "Tell the agent what to do" }
+                } else { "Message ${if p.grok { "Grok" } else { "Hermes" }}" }
+                v.field("message", hint, draft.clone(), ui.FieldSpec { w: .Fill, h: fixed(38.0), style }, { move text => .ChatDraft(text) })
                 v.on_key(.Enter, ui.Mods {}, .ChatSend)
                 v.on_key(.Escape, ui.Mods {}, .ToggleChat)
-                choice(th, mut v, "send", "Send", 58.0, 34.0, !t.draft.trim().is_empty(), .ChatSend)
+                let ready = if ai { p.question_ready() } else { !t.draft.trim().is_empty() }
+                choice(th, mut v, "send", "Send", 58.0, 34.0, ready, .ChatSend)
             }
         }
         }
         v.row("destination", ui.Box { w: .Fill, h: fixed(32.0) }) { mut v =>
-            let hint = if p.settings { destination(s.ai.provider) } else if p.grok { "xAI API  /  Sends chat history to xAI" } else { "Local agent  /  Tools may run on your PC" }
-            let label = if t.error.is_empty() || p.settings { hint } else { t.error.clone() }
-            put(mut v, label, 16.0, 12.0, w - 32.0, 12.0, 0, if t.error.is_empty() || p.settings { th.muted } else { th.link })
+            let hint = if p.settings || ai { destination(s.ai.provider) } else if p.grok { "xAI API  /  Sends chat history to xAI" } else { "Local agent  /  Tools may run on your PC" }
+            let err = if p.settings { "" } else if ai { p.ask.error.clone() } else { t.error.clone() }
+            let shown = if err.is_empty() { hint } else { err.clone() }
+            put(mut v, shown, 16.0, 12.0, w - 32.0, 12.0, 0, if err.is_empty() { th.muted } else { th.link })
         }
     }
 }

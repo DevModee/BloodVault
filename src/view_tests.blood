@@ -575,16 +575,45 @@ test "chat targets the chosen provider and only attaches text on request" {
         assert d.s.chat.active.draft == "What is left?"
         click(mut d, 946.0, 669.0)
         assert d.s.chat.active.attachment == original && d.s.chat.active.label == "Home.md"
-        click(mut d, 1007.0, 26.0)
+        click(mut d, 1007.0, 64.0)
         assert d.s.chat.grok && d.s.chat.active.draft.is_empty() && d.s.chat.active.label.is_empty()
-        click(mut d, 950.0, 26.0)
+        click(mut d, 950.0, 64.0)
         assert !d.s.chat.grok && d.s.chat.active.draft == "What is left?"
         press(mut d, .Enter)
         assert d.s.chat.waiting
         click(mut d, 1200.0, 713.0)
         assert !d.s.chat.waiting && d.s.chat.active.draft == "What is left?"
-        click(mut d, 1073.0, 26.0)
+        click(mut d, 1073.0, 64.0)
         assert d.s.chat.active.draft.is_empty() && d.s.chat.active.label.is_empty()
+        click(mut d, 1254.0, 26.0)
+        assert !d.s.chat.open && d.s.tabs[0].buf.text == original && !d.s.tabs[0].dirty
+    }
+}
+
+test "Ask mode keeps its own draft, attachment and errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = open(tmp.path())?
+        let original = d.s.tabs[0].buf.text.clone()
+        press(mut d, .Char('j'), ui.Mods { cmd: true, shift: true })
+        assert d.s.chat.open && d.s.chat.mode == .Chat
+        click(mut d, 933.0, 22.0)
+        assert d.s.chat.mode == .Ask
+        write(mut d, "hola")
+        assert d.s.chat.ask.draft == "hola" && d.s.chat.active.draft.is_empty()
+        click(mut d, 946.0, 669.0)
+        assert d.s.chat.ask.attachment == original && d.s.chat.ask.label == "Home.md"
+        assert d.s.chat.active.label.is_empty()
+        click(mut d, 1254.0, 669.0)
+        assert d.s.chat.ask.label.is_empty() && d.s.chat.ask.attachment.is_empty()
+        press(mut d, .Enter)
+        assert !d.s.chat.busy() && d.s.chat.ask.draft == "hola"
+        assert d.s.chat.ask.error == "Choose a provider in AI settings."
+        click(mut d, 1026.0, 22.0)
+        assert d.s.chat.mode == .Chat && d.s.chat.active.draft.is_empty()
+        click(mut d, 933.0, 22.0)
+        assert d.s.chat.mode == .Ask && d.s.chat.ask.draft == "hola"
         click(mut d, 1254.0, 26.0)
         assert !d.s.chat.open && d.s.tabs[0].buf.text == original && !d.s.tabs[0].dirty
     }
