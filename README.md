@@ -25,7 +25,9 @@ BloodVault reads every note in a folder into memory when it opens. Search, backl
 ![Search over 5,000 notes](docs/search.png)
 
 - Search by name, folder, text and `#tag` in one box. Each result shows the line that matched. The time under the list is measured on every keystroke.
-- Backlinks for the open note, with the line that links to it. Click one to jump to that line.
+- Backlinks for the open note, with the line that links to it. Click one to jump to that line. Below them, the lines that name the note without a link, each with a button that links it.
+- Obsidian [bases](#bases): tables, lists, cards and boards made from the properties of your notes.
+- Scripts written for [DataviewJS](#dataviewjs), off until you allow them in a vault.
 - Reading view, editor and a split view of both. `Ctrl+E` switches.
 - Headings, lists, task boxes you can tick, quotes, callouts, code blocks, tables, links and frontmatter in the reading view. Drag to select text and copy it.
 - Code blocks are colored for Rust, JavaScript, TypeScript, Python, shell, JSON, C, SQL, YAML, TOML, Swift, Kotlin, diff and Blood.
@@ -36,6 +38,7 @@ BloodVault reads every note in a folder into memory when it opens. Search, backl
 - Tabs, back and forward history, a closed tab can be reopened, and a tag list that filters the sidebar.
 - The tabs you left open in a vault are open when you come back to it, each at the line where you were reading.
 - Renaming a note rewrites the links that point to it. Give the new name with folders to move it. A link to a note that does not exist creates it.
+- Right-click a tag in the tag list to rename it in every note, with the tags nested in it.
 - Deleting a note asks first and moves it to `.trash` inside the vault.
 - What other programs change in the folder shows up when you come back to the window.
 
@@ -58,7 +61,37 @@ LIMIT 10
 - `LIST`, `TABLE` and `TASK` read the saved index. Sources include nested tags, quoted folders, links to `[[Note]]`, `outgoing([[Note]])`, parentheses, `and`, `or` and `-`.
 - Use flat frontmatter, `key:: value` or `[key:: value]`, comparisons, `contains`, ISO dates and `date(today)`. Task rows expose `text`, `line` and `completed`.
 - Supported file fields include `name`, `link`, `path`, `folder`, `ext`, `size`, `day`, `ctime`, `cday`, `mtime`, `mday`, `tags`, `etags`, `aliases`, `inlinks` and `outlinks`.
-- This is a subset of [Dataview](https://blacksmithgu.github.io/obsidian-dataview/queries/query-types/). Use clauses in the order above. Unsupported query syntax leaves the block visible with an explanation. DataviewJS stays code.
+- This is a subset of [Dataview](https://blacksmithgu.github.io/obsidian-dataview/queries/query-types/). Use clauses in the order above. Unsupported query syntax leaves the block visible with an explanation.
+
+### DataviewJS
+
+`dataviewjs` blocks stay as code until you press `Ctrl+P` and pick **Allow the DataviewJS scripts of this vault**. The choice is kept outside the vault, so a vault from someone else never arrives with its scripts allowed.
+
+![A script that builds a table and a task list](docs/dataviewjs.png)
+
+```dataviewjs
+const books = dv.pages("#book").where(b => b.rating)
+dv.header(3, `${books.length} books`)
+dv.table(["Book", "Rating"], books.sort(b => b.rating, "desc").map(b => [b.file.link, b.rating]))
+dv.taskList(books.file.tasks.where(t => !t.completed))
+```
+
+- A script reads the properties, tags, links and tasks of the saved notes and writes Markdown. It cannot read the body of a note, change one, or reach files or the network. Ticking a box of `dv.taskList` changes the note that has the task.
+- It has `dv.pages`, `page`, `current`, `pagePaths`, `array`, `header`, `paragraph`, `span`, `el`, `list`, `table`, `taskList`, the `markdown` versions of the last three, `fileLink`, `sectionLink`, `date`, `duration`, `compare` and `equal`, and the array methods of Dataview. Dates have the everyday part of Luxon, such as `plus`, `diff`, `startOf` and `toFormat`.
+- `document`, `app`, `moment`, `dv.container`, `dv.view`, `dv.io`, `dv.query` and inline `$=` scripts are not there. A script that uses one stays on screen as code with the reason.
+- Scripts run again when a note is saved. One that takes more than two seconds or 64 MB is stopped and waits until its code changes.
+
+## Bases
+
+A `.base` file opens in a tab of its own, and `![[Books.base]]` or `![[Books.base#To read]]` shows it inside a note. A `base` code block works too. Click the name of a view to switch to it. **Split** shows the YAML next to the result.
+
+![A base with four views](docs/bases.png)
+
+- Table, list, cards and board views, with filters, formulas, sorting, groups, limits and the summaries in the footer.
+- Formulas have the operators of Obsidian and most of its functions for text, numbers, dates, lists, links and files.
+- Cards and boards are drawn as text, one property under the other, without covers or drag and drop.
+- Not supported: the map view, regular expressions, `html()`, `image()`, `icon()`, `random()` and `file.properties`. Only Markdown notes are listed, not attachments. A base that uses something BloodVault does not know shows what it is and no rows, so a wrong list never looks right.
+- To create, rename or delete a `.base` file, use another program. BloodVault edits the ones that exist.
 
 
 ## Writing
@@ -80,6 +113,8 @@ Reading view hides paired `%%comments%%` and trailing block IDs, highlights `==m
 Paste a clipboard PNG into the editor with `Ctrl+V` on desktops that support image clipboard access. BloodVault writes a new attachment and inserts its wiki link. It reads `attachmentFolderPath` from `.obsidian/app.json` and defaults to the vault root. Undo removes the link and leaves the file in place.
 
 On Linux, BloodVault uses `wl-paste` (from `wl-clipboard`) on Wayland or `xclip` on X11 for PNG paste in notes and Canvas.
+
+Select text in Edit or Split and pick **Move the selection to a new note** in `Ctrl+P`. The new note gets the text and a link stays in its place.
 
 ### Local recovery
 
@@ -296,10 +331,11 @@ Before the fix, BloodVault used [90.62% of one core at idle](bench/results-0.7.0
 
 File operations refuse parent segments, absolute paths, drive letters, alternate streams and device names. Relative links like `[note](../Note.md)` resolve against the index only when the destination is still inside the vault. A `[[../../secret]]` link does nothing. Junctions and symbolic links are not followed. `node_modules` and every folder whose name starts with a dot, such as `.git` and `.obsidian`, are skipped.
 
-Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. The editor contacts the network when you send a message in [optional chat](#optional-chat). The [portable](#portable-windows-updates) and [installed](#windows-installation-and-automatic-updates) Windows updaters contact GitHub separately unless disabled. Outside the vault the editor stores recovery copies, the path of the last folder, the theme, when to ask for a GitHub star, and the tabs open in each one with your place in each note, in `%APPDATA%\BloodVault`. The settings in `.obsidian` are read and never written, and which plugins you turned on is kept in `%APPDATA%\BloodVault` too.
+Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. The editor contacts the network when you send a message in [optional chat](#optional-chat). The [portable](#portable-windows-updates) and [installed](#windows-installation-and-automatic-updates) Windows updaters contact GitHub separately unless disabled. Outside the vault the editor stores recovery copies, the path of the last folder, the theme, when to ask for a GitHub star, and the tabs open in each one with your place in each note, in `%APPDATA%\BloodVault`. The settings in `.obsidian` are read and never written, and which plugins you turned on, and whether scripts may run, is kept in `%APPDATA%\BloodVault` too.
 
 ## Limits
 
+- Renaming a tag leaves code blocks, queries and bases as they are.
 - Not here yet: sync and Mermaid diagrams other than flowcharts, pies and `xychart-beta`.
 - Most Obsidian plugins do not run. Only commands that edit the open note do, and there is no browser inside.
 - Search ignores accents on Latin letters, including Romanian, Czech and Vietnamese. Paths keep their accents.
