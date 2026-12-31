@@ -1,0 +1,36 @@
+namespace vault.mentions.tests
+
+priv fn found(text: str, names: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for m in vault.mentions.find(text, names) { out.push("${m.line}:${text[m.start..m.end]}") }
+    std.text.join(out, " / ")
+}
+
+test "names are found as whole words, in any case and without accents" {
+    assert found("Plan the trip.\nThe PLAN, a plan-b, planet, replan", ["plan"]) == "0:Plan / 1:PLAN / 1:plan"
+    assert found("Ver Índice y el i\u{301}ndice, no subíndice", ["indice"]) == "0:Índice / 0:i\u{301}ndice"
+    assert found("The Long Road and the long", ["long", "long road"]) == "0:Long Road / 0:long"
+    assert found("日本 and 日本語", ["日本"]) == "0:日本"
+    assert found("", ["plan"]) == ""
+}
+
+test "links, code, addresses, tags and frontmatter are left alone" {
+    assert found("---\ntitle: Plan\n---\n[[Plan]] ![[Plan]] [Plan](Plan.md) `Plan` #Plan https://x.org/Plan <Plan>\n```\nPlan\n```\n[ ] Plan", ["plan"]) == "7:Plan"
+    assert found("[[Plan and `Plan", ["plan"]) == "0:Plan / 0:Plan"
+}
+
+priv fn id_of(ix: vault.index.Index, path: str) -> u32 { ix.find_path(path) ?? 9 }
+
+test "the link keeps the words that were there" {
+    let ix = vault.index.build([
+        vault.index.Note.new("Work/Plan.md", "---\naliases: [The plan, ab]\n---\n"),
+        vault.index.Note.new("Home/Plan.md", ""),
+        vault.index.Note.new("Home/Log.md", ""),
+        vault.index.Note.new("Road.md", ""),
+    ], [])
+    assert vault.mentions.names_of(ix.notes[id_of(ix, "Work/Plan.md").to_u64()]) == ["plan", "the plan"]
+    assert vault.mentions.link(ix, id_of(ix, "Road.md"), id_of(ix, "Home/Log.md"), "Road", false) == "[[Road]]"
+    assert vault.mentions.link(ix, id_of(ix, "Road.md"), id_of(ix, "Home/Log.md"), "road", false) == "[[Road|road]]"
+    assert vault.mentions.link(ix, id_of(ix, "Road.md"), id_of(ix, "Home/Log.md"), "road", true) == "[[Road\\|road]]"
+    assert vault.mentions.link(ix, id_of(ix, "Work/Plan.md"), id_of(ix, "Home/Log.md"), "Plan", false) == "[[Work/Plan|Plan]]"
+}

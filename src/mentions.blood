@@ -1,0 +1,119 @@
+/// Places where a note is named without a link, and the link that would go there.
+namespace vault.mentions
+
+pub struct Mention {
+    pub line: u32
+    /// The words in the text of the note, in bytes.
+    pub start: u64
+    pub end: u64
+}
+
+priv fn in_word(text: str, at: u64) -> bool {
+    let b = text.byte(at)
+    b >= 128 || b == '_' || std.text.is_ascii_alnum(b)
+}
+
+/// Past the code, link, address or tag that starts at `i`, or `i` when none does.
+priv fn past(text: str, i: u64, end: u64) -> u64 {
+    let b = text.byte(i)
+    if b == '`' { return vault.scan.skip_code(text, i, end) }
+    if b == '#' { return i + vault.scan.tag_len(text, i) }
+    if b == '[' {
+        if i + 1 < end && text.byte(i + 1) == '[' {
+            let stop = vault.scan.wikilink_end(text, i)
+            return if stop > 0 && stop <= end { stop } else { i }
+        }
+        let close = std.bytes.find_byte(text, i, end, ']')
+        if close + 1 < end && text.byte(close + 1) == '(' {
+            if vault.scan.destination(text, close + 2, end) is .Some((_, _, stop)) { return stop }
+        }
+        return i
+    }
+    if b == '<' {
+        let close = std.bytes.find_byte(text, i, end, '>')
+        return if close < end { close + 1 } else { i }
+    }
+    if (b == 'h' || b == 'H') && (i == 0 || !in_word(text, i - 1)) {
+        let low = std.text.ascii_lower_str(text[i..std.text.floor_char_boundary(text, std.num.min(i + 8, end))].clone())
+        if low.starts_with("http://") || low.starts_with("https://") {
+            let k = i
+            while k < end && text.byte(k) > 32 { k += 1 }
+            return k
+        }
+    }
+    i
+}
+
+/// Where `name`, already folded, starts at `i` as whole words: the end of it, or 0.
+priv fn named(text: str, i: u64, end: u64, name: str) -> u64 {
+    if i > 0 && in_word(text, i - 1) && in_word(text, i) { return 0 }
+    let got = ""
+    let k = i
+    while k < end && got.len() < name.len() {
+        let step = std.text.decode_char(text, k).len
+        got.push(vault.scan.fold(text[k..k + step].clone()))
+        k += step
+        if !name.starts_with(got) { return 0 }
+    }
+    if got != name { return 0 }
+    // A mark that combines with the last letter is part of it.
+    while k < end && text.byte(k) >= 128 && vault.scan.fold(text[k..k + std.text.decode_char(text, k).len].clone()).is_empty() { k += std.text.decode_char(text, k).len }
+    if k < end && in_word(text, k) && in_word(text, k - 1) { 0 } else { k }
+}
+
+/// Shorter names are common words, so they are not looked for.
+pub const SHORTEST: u64 = 3
+
+/// Every place of `text` that names one of `names` outside links, code, addresses and
+/// frontmatter. `names` are folded, and the longest one that fits wins.
+pub fn find(text: str, names: Vec<str>, most: u64 = 100) -> Vec<Mention> {
+    let out: Vec<Mention> = []
+    let skip = vault.app.fences(text)
+    let at: u64 = 0
+    let line: u32 = 0
+    let n = text.len()
+    loop {
+        let end = std.bytes.find_byte(text, at, n, '\n')
+        if !skip[line.to_u64()] {
+            let low = vault.scan.fold(text[at..end].clone())
+            let here = false
+            for name in names { if low.contains(name) { here = true } }
+            let i = at
+            while here && i < end {
+                let jump = past(text, i, end)
+                if jump > i { i = jump; continue }
+                let stop: u64 = 0
+                for name in names { stop = std.num.max(stop, named(text, i, end, name)) }
+                if stop > 0 {
+                    if out.len() >= most { return out }
+                    out.push(Mention { line, start: i, end: stop })
+                    i = stop
+                } else { i += std.text.decode_char(text, i).len }
+            }
+        }
+        if end >= n { break }
+        at = end + 1
+        line += 1
+    }
+    out
+}
+
+/// What a note is called, folded: its name and its aliases.
+pub fn names_of(note: vault.index.Note) -> Vec<str> {
+    let out: Vec<str> = []
+    let all: Vec<str> = [note.name.clone()]
+    for a in note.aliases { all.push(a.clone()) }
+    for x in all {
+        let name = vault.scan.fold(x.trim())
+        if name.len() >= SHORTEST && !out.contains(name) { out.push(move name) }
+    }
+    out
+}
+
+/// The link to put in place of `words`, which name the note `id` inside the note `from`.
+pub fn link(ix: vault.index.Index, id: u32, from: u32, words: str, in_table: bool) -> str {
+    let note = ix.notes[id.to_u64()]
+    let short = ix.resolve(note.name, from) is .Some(got) && got == id
+    let target = if short { note.name.clone() } else { vault.path.without_extension(note.path) }
+    if target == words { "[[$target]]" } else { "[[$target${if in_table { "\\|" } else { "|" }}$words]]" }
+}
