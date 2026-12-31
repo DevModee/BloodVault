@@ -10,9 +10,9 @@ Package {
     // The app has a window of its own, so Windows should not add a console.
     // Native helpers and the JavaScript engine that runs Obsidian plugins.
     ffi: Ffi {
-        symbols: ["bv_chat_*", "bv_js_*", "bv_canvas_*", "bv_birth", "bv_radeon_cpu_ms", "bv_portable_update"]
-        common: Link { c_sources: ["vendor/quickjs/quickjs-amalgam.c", "c/bv_js.c", "c/birth.c", "c/radeon.c", "c/chat.c", "c/bv_canvas.c", "c/portable.c"], include_dirs: ["c", "vendor/quickjs"] }
-        windows: Link { libs: ["winhttp"], c_flags: ["-std=c11", "-D_CRT_SECURE_NO_WARNINGS", "-w"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        symbols: ["bv_chat_*", "bv_keys_*", "bv_js_*", "bv_canvas_*", "bv_birth", "bv_radeon_cpu_ms", "bv_portable_update"]
+        common: Link { c_sources: ["vendor/quickjs/quickjs-amalgam.c", "c/bv_js.c", "c/birth.c", "c/radeon.c", "c/chat.c", "c/keys.c", "c/bv_canvas.c", "c/portable.c"], include_dirs: ["c", "vendor/quickjs"] }
+        windows: Link { libs: ["winhttp", "advapi32"], c_flags: ["-std=c11", "-D_CRT_SECURE_NO_WARNINGS", "-w"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
         macos: Link { libs: ["curl"], c_flags: ["-std=c11", "-w"] }
         linux: Link { libs: ["curl", "xcb"], c_flags: ["-std=gnu11", "-w"] }
     }

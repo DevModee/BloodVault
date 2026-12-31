@@ -1,0 +1,211 @@
+/// API keys. Windows and macOS use the system credential store; Linux reads an
+/// environment variable. Only the last four characters are ever shown or kept in state.
+namespace vault.keys
+
+/// Service name used in the system credential store.
+pub const SERVICE: str = "BloodVault"
+/// Longest key accepted, in bytes.
+pub const MAX_KEY_BYTES: u64 = 2048
+
+/// Low-level store implemented in `c/keys.c`.
+pub extern service Native {
+    fn get(service: [u8], account: [u8], mut out: [u8]) -> i64 = "bv_keys_get"
+    fn set(service: [u8], account: [u8], secret: [u8]) -> i32 = "bv_keys_set"
+    fn delete(service: [u8], account: [u8]) -> i32 = "bv_keys_delete"
+}
+
+priv fn store_error(code: i64) -> ui.desktop.CredentialError {
+    if code == -1 { .NotFound }
+    else if code == -2 { .AccessDenied }
+    else if code == -3 { .InvalidKey }
+    else if code == -4 { .InvalidSecret }
+    else if code == -6 { .Unsupported }
+    else { .Failed }
+}
+
+/// Credential host backed by the Windows Credential Manager.
+pub layer Store.Windows: ui.desktop.CredentialHost needs { Native } {
+    fn get(service_name: str, account: str) -> Vec<u8> fails { ui.desktop.CredentialError } {
+        ui.desktop.validate_credential_key(service_name, account)?
+        if !std.os.windows() { fail .Unsupported }
+        let buf = std.bytes.Bytes.zeroed(MAX_KEY_BYTES)
+        let out: [u8] = buf.slice_mut(0u64, MAX_KEY_BYTES)
+        let n = Native.get(std.bytes.of_str(service_name).view_of(), std.bytes.of_str(account).view_of(), mut out)
+        if n < 0 { fail store_error(n) }
+        if n == 0 || n.to_u64() > MAX_KEY_BYTES { fail .InvalidSecret }
+        let bytes = buf.into_vec()
+        let copy: Vec<u8> = Vec.with_capacity_u8(n.to_u64())
+        copy.push_bytes(bytes[0..n.to_u64()])
+        std.Vec.zeroize(mut bytes)
+        copy
+    }
+    fn set(service_name: str, account: str, secret: [u8]) fails { ui.desktop.CredentialError } {
+        ui.desktop.validate_credential_key(service_name, account)?
+        ui.desktop.validate_credential_secret(secret)?
+        if !std.os.windows() { fail .Unsupported }
+        if secret.len() > MAX_KEY_BYTES { fail .InvalidSecret }
+        let rc = Native.set(std.bytes.of_str(service_name).view_of(), std.bytes.of_str(account).view_of(), secret)
+        if rc != 0 { fail store_error(rc.to_i64()) }
+    }
+    fn delete(service_name: str, account: str) fails { ui.desktop.CredentialError } {
+        ui.desktop.validate_credential_key(service_name, account)?
+        if !std.os.windows() { fail .Unsupported }
+        let rc = Native.delete(std.bytes.of_str(service_name).view_of(), std.bytes.of_str(account).view_of())
+        if rc != 0 { fail store_error(rc.to_i64()) }
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum KeyError { Denied, Invalid, Unsupported, Store }
+
+priv fn from_cred(e: ui.desktop.CredentialError) -> KeyError {
+    if e is .AccessDenied { .Denied }
+    else if e is .InvalidKey || e is .InvalidSecret { .Invalid }
+    else if e is .Unsupported { .Unsupported }
+    else { .Store }
+}
+
+pub fn read_error(e: KeyError) -> str {
+    match e {
+        .Denied => "Access to the key store was denied."
+        .Unsupported => "This system has no key store."
+        .Store => "The saved key could not be read."
+        .Invalid => "The saved key is not valid."
+    }
+}
+
+pub fn save_error(e: KeyError) -> str {
+    match e {
+        .Denied => "Access to the key store was denied."
+        .Unsupported => "This system has no key store."
+        .Store => "The key could not be saved."
+        .Invalid => "That key cannot be saved."
+    }
+}
+
+pub fn remove_error(e: KeyError) -> str {
+    match e {
+        .Denied => "Access to the key store was denied."
+        .Unsupported => "This system has no key store."
+        .Store => "The key could not be removed."
+        .Invalid => "The key could not be removed."
+    }
+}
+
+/// The environment variable Linux reads for a provider.
+pub fn env_name(p: vault.ai.Provider) -> str {
+    match p {
+        .Bf16 => "BLOODVAULT_BF16_KEY"
+        .OpenAI => "BLOODVAULT_OPENAI_KEY"
+        .Grok => "XAI_API_KEY"
+        .Hermes => "BLOODVAULT_HERMES_KEY"
+        .Ollama => ""
+    }
+}
+
+/// Whether the system credential store is used instead of an environment variable.
+pub fn store_available() -> bool { !std.os.linux() }
+
+/// Trims blanks and checks a pasted key. Printable ASCII only, as the transport expects.
+pub fn clean(raw: str) -> Option<str> {
+    let text = raw.trim()
+    if text.is_empty() || text.len() > MAX_KEY_BYTES { return .None }
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 33 || b > 126 { return .None }
+    }
+    .Some(text.clone())
+}
+
+/// Last four characters of a key, for display.
+pub fn last4(key: str) -> str {
+    if key.len() <= 4 { return key.clone() }
+    key[key.len() - 4..key.len()].clone()
+}
+
+/// What the app remembers about a stored key. Never the key itself.
+@derive(Eq, Show)
+pub struct Info { pub present: bool = false, pub last4: str = "" }
+
+pub fn Info.label(i: Info) -> str {
+    if i.present { "Key ending in ${i.last4}" } else { "No key" }
+}
+
+/// Per-provider key presence, for the settings panel.
+pub struct Status {
+    priv bf16: Info = Info {}
+    priv openai: Info = Info {}
+}
+
+pub fn Status.empty() -> Status { Status {} }
+
+pub fn Status.get(s: Status, p: vault.ai.Provider) -> Info {
+    match p {
+        .Bf16 => s.bf16.clone()
+        .OpenAI => s.openai.clone()
+        _ => Info {}
+    }
+}
+
+pub fn Status.set(mut s: Status, p: vault.ai.Provider, move info: Info) {
+    match p {
+        .Bf16 => s.bf16 = move info
+        .OpenAI => s.openai = move info
+        _ => {}
+    }
+}
+
+/// Reads the key of `p`, if there is one. Ollama needs none.
+pub fn read(p: vault.ai.Provider) -> Option<str> needs { std.sys.Env, ui.desktop.CredentialHost } fails { KeyError } {
+    if p is .Ollama { return .None }
+    if std.os.linux() {
+        let raw = std.sys.Env.var(env_name(p)) ?? return .None
+        .Some(clean(raw)?)
+    } else {
+        let got = ui.desktop.CredentialHost.get(SERVICE, p.name()) catch { e => {
+            if e is .NotFound { return .None }
+            fail from_cred(e)
+        } }
+        let text = std.text.from_utf8_lossy(got.view_of())
+        let key = clean(text) ?? { std.Vec.zeroize(mut got); fail .Invalid }
+        std.Vec.zeroize(mut got)
+        .Some(key)
+    }
+}
+
+/// Saves a key in the system store. Linux has no store in this version.
+pub fn save(p: vault.ai.Provider, key: str) needs { ui.desktop.CredentialHost } fails { KeyError } {
+    if p is .Ollama { return }
+    if std.os.linux() { fail .Unsupported }
+    let trimmed = clean(key) ?? fail .Invalid
+    ui.desktop.CredentialHost.set(SERVICE, p.name(), std.bytes.of_str(trimmed).view_of()) catch { e => fail from_cred(e) }
+}
+
+/// Removes the key of `p`. A missing key is not an error.
+pub fn remove(p: vault.ai.Provider) needs { ui.desktop.CredentialHost } fails { KeyError } {
+    if p is .Ollama { return }
+    if std.os.linux() { fail .Unsupported }
+    ui.desktop.CredentialHost.delete(SERVICE, p.name()) catch { e => {
+        if e is .NotFound { return }
+        fail from_cred(e)
+    } }
+}
+
+/// Presence and last four characters of a stored key.
+pub fn info(p: vault.ai.Provider) -> Info needs { std.sys.Env, ui.desktop.CredentialHost } fails { KeyError } {
+    let key = read(p)? ?? return Info {}
+    let shown = last4(key)
+    Info { present: true, last4: move shown }
+}
+
+/// Presence of a key and, when the store failed, the message to show.
+pub fn info_or(p: vault.ai.Provider) -> (Info, str) needs { std.sys.Env, ui.desktop.CredentialHost } {
+    let info = info(p) catch { e => return (Info {}, read_error(e)) }
+    (info, "")
+}
+
+/// What to tell the user when a provider that needs a key has none.
+pub fn absent_text(p: vault.ai.Provider) -> str {
+    if p is .Ollama { return "" }
+    if std.os.linux() { "Set ${env_name(p)} on this computer." } else { "Paste a key first." }
+}
