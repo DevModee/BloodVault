@@ -270,3 +270,20 @@ test "links in the properties of a note open" {
         assert s.active_path() == "Herbert.md"
     }
 }
+
+test "Escape closes the dialog on top before the AI settings behind it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "#work\n")?
+        let s = start(root)?
+        send(mut s, .ToggleChat)
+        send(mut s, .ChatSettings)
+        send(mut s, .TagEdit("work"))
+        send(mut s, .Escape)
+        assert s.dialog is .None && s.chat.settings
+        send(mut s, .Escape)
+        assert !s.chat.settings
+    }
+}

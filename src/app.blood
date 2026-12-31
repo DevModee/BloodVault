@@ -1812,7 +1812,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         } else if s.results.hits.is_empty() {
             if s.new_name() is .Some(rel) { s.palette = .None; s.jobs.push(.Create { path: rel, text: "", cursor: .None }) }
         } else { s.pick(s.sel, fresh) }
-        .Escape => if s.chat.open && s.chat.settings {
+        .Escape => if s.chat.open && s.chat.settings && s.dialog is .None && s.palette is .None {
             s.chat.toggle_settings()
             cmds.focus(chat_id())
         } else if s.leave_overlay() { s.focus_editor(mut cmds) }
