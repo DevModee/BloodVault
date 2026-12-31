@@ -1,27 +1,14 @@
 /// Optional chat. Only a user submission can queue a network request.
 namespace vault.chat
 
-pub extern service Transport {
-    fn start(port: i32, key: [u8], body: [u8]) -> i32 = "bv_chat_start"
-    fn status() -> i32 = "bv_chat_status"
-    fn read(mut out: [u8]) -> u64 = "bv_chat_read"
-    fn drop() = "bv_chat_drop"
-}
-
 @derive(std.Json)
-pub struct Message { pub role: str, pub content: str }
-
-@derive(std.Json)
-priv struct Completion { model: str, messages: Vec<Message>, stream: bool }
-
-@derive(std.Json)
-priv struct Response { model: str, input: Vec<Message>, store: bool }
+priv struct Response { model: str, input: Vec<vault.ai.Message>, store: bool }
 
 pub struct Thread {
     pub draft: str = ""
     pub label: str = ""
     pub attachment: str = ""
-    pub history: Vec<Message> = []
+    pub history: Vec<vault.ai.Message> = []
     pub error: str = ""
     pub y: f32 = 0.0
     pub lines: Vec<Line> = []
@@ -92,9 +79,9 @@ pub fn Panel.submit(mut p: Panel) {
 
 pub fn Panel.payload(p: Panel, model: str) -> str {
     let items = p.active.history.clone()
-    items.push(Message { role: "user", content: p.active.question() })
+    items.push(vault.ai.Message { role: "user", content: p.active.question() })
     if p.grok { std.json.encode(Response { model: model.clone(), input: move items, store: false }) }
-    else { std.json.encode(Completion { model: model.clone(), messages: move items, stream: false }) }
+    else { vault.ai.chat_body(model, move items, false, vault.ai.MAX_TOKENS) }
 }
 
 pub fn answer(grok: bool, raw: str) -> str fails { std.json.Bad } {
@@ -126,14 +113,8 @@ priv fn Panel.failed(mut p: Panel, error: str) {
 pub fn Panel.finish(mut p: Panel, code: i32, raw: str) {
     if !p.waiting { return }
     if code != 200 {
-        p.failed(match code {
-            -2 => "Reply too large. Ask for a shorter answer."
-            -3 => "Previous requests are closing. Try again."
-            -4 => "Check the API key and request size."
-            401 | 403 => "Access denied. Check the API key."
-            429 => "Rate limit reached. Try again later."
-            _ => if code < 0 { "Connection failed. Check the service." } else { "Request failed (HTTP $code)." }
-        })
+        let provider = if p.grok { vault.ai.Provider.Grok } else { vault.ai.Provider.Hermes }
+        p.failed(vault.ai.error_text(code, provider))
         return
     }
     let reply = answer(p.grok, raw) catch { std.json.Bad { .. } => { p.failed("Invalid reply from the service."); return } }
@@ -142,8 +123,8 @@ pub fn Panel.finish(mut p: Panel, code: i32, raw: str) {
     let caption = if p.active.label.is_empty() { p.active.draft.clone() } else { "${p.active.draft}\n+ ${p.active.label}" }
     p.active.captions.push(move caption)
     let question = p.active.question()
-    p.active.history.push(Message { role: "user", content: move question })
-    p.active.history.push(Message { role: "assistant", content: move reply })
+    p.active.history.push(vault.ai.Message { role: "user", content: move question })
+    p.active.history.push(vault.ai.Message { role: "assistant", content: move reply })
     p.active.draft = ""
     p.waiting = false
     p.queued = false
@@ -151,7 +132,7 @@ pub fn Panel.finish(mut p: Panel, code: i32, raw: str) {
     p.active.y = 1.0e8
 }
 
-priv fn Panel.begin(mut p: Panel) needs { std.sys.Env, Transport } {
+priv fn Panel.begin(mut p: Panel) needs { std.sys.Env, vault.ai.Transport } {
     p.queued = false
     let name = if p.grok { "XAI_API_KEY" } else { "BLOODVAULT_HERMES_KEY" }
     let key = std.sys.Env.var(name) ?? ""
@@ -161,7 +142,9 @@ priv fn Panel.begin(mut p: Panel) needs { std.sys.Env, Transport } {
     let model = if p.grok { std.sys.Env.var("BLOODVAULT_GROK_MODEL") ?? "grok-4.7" } else { "hermes-agent" }
     let body = p.payload(model)
     if body.len() > 131072 { p.failed("Chat over 128 KiB. Start a new chat."); return }
-    let code = Transport.start(port.to_i32(), std.bytes.of_str(key).view_of(), std.bytes.of_str(body).view_of())
+    let provider = if p.grok { vault.ai.Provider.Grok } else { vault.ai.Provider.Hermes }
+    let code = vault.ai.Transport.start(provider.dest(), port.to_i32(), vault.ai.IDLE_MS,
+        std.bytes.of_str(key).view_of(), std.bytes.of_str(body).view_of())
     if code != 0 { p.finish(code, "") }
 }
 
@@ -199,17 +182,17 @@ pub fn Thread.layout(mut t: Thread, width: f32, h: f32) -> bool needs { vault.pa
 }
 
 /// Called between frames. An idle panel does no work and makes no requests.
-pub fn Panel.poll(mut p: Panel) -> bool needs { std.sys.Env, Transport } {
-    if p.discard { Transport.drop(); p.discard = false }
+pub fn Panel.poll(mut p: Panel) -> bool needs { std.sys.Env, vault.ai.Transport } {
+    if p.discard { vault.ai.Transport.drop(); p.discard = false }
     if !p.waiting { return false }
     if p.queued { p.begin(); return true }
-    let code = Transport.status()
+    let code = vault.ai.Transport.status()
     if code == 0 { return false }
-    defer Transport.drop()
+    defer vault.ai.Transport.drop()
     if code != 200 { p.finish(code, ""); return true }
     let buf = std.bytes.Bytes.zeroed(524288)
     let out: [u8] = buf.slice_mut(0u64, 524288u64)
-    let n = Transport.read(mut out)
+    let n = vault.ai.Transport.read(mut out, 0u64)
     let bytes = buf.into_vec()
     p.finish(code, std.text.from_utf8_lossy(bytes[0..n]))
     true

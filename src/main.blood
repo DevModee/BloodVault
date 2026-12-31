@@ -65,7 +65,7 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
     sh.on_change { info => .Window { w: info.w, h: info.h } }
 }
 
-priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js, Radeon, vault.chat.Transport } {
+priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js, Radeon, vault.ai.Transport } {
     let r = ui.app.Runner.open<Win, vault.app.Msg>()
     r.font(vault.page.ITALIC, "SegoeUI-Italic")
     r.font(vault.page.BOLD_ITALIC, "SegoeUI-BoldItalic")
@@ -167,7 +167,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
         r.set_idle_wait_ms(if s.chat.waiting { 120 } else if s.unsaved_mark() != 0 { 200 } else if !idle.checked { 500 } else { 2000 })
         if s.done { r.request_quit() }
     }
-    vault.chat.Transport.drop()
+    vault.ai.Transport.drop()
     if size_pending { vault.work.keep_window_size(last_w, last_h) }
     r.close()
     0
@@ -232,7 +232,7 @@ pub fn main() -> u8 {
                 let root = if folder.is_empty() { vault.work.last_vault() } else {
                     vault.work.tidy(std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => folder.clone() })
                 }
-                let status = provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, vault.chat.Transport } { window(root) }
+                let status = provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, vault.ai.Transport } { window(root) }
                 if status == 0 && std.os.windows() { provide { Portable } { let _ = Portable.update() } }
                 status
             }

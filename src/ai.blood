@@ -1,0 +1,247 @@
+/// AI providers, request bodies, server-sent events and friendly errors.
+/// Nothing here touches the disk or reads settings.
+namespace vault.ai
+
+/// Time without receiving data before a request is cut.
+pub const IDLE_MS: i32 = 120000
+/// Output limit sent with every request so servers reserve a known amount.
+pub const MAX_TOKENS: u64 = 4096
+
+/// Streaming transport to a fixed destination. Destinations are small ids into
+/// the table in `c/chat.c`; the host never comes from Blood or from a setting.
+pub extern service Transport {
+    fn start(dest: i32, port: i32, idle_ms: i32, key: [u8], body: [u8]) -> i32 = "bv_chat_start"
+    fn get(dest: i32, port: i32, idle_ms: i32, key: [u8]) -> i32 = "bv_chat_get"
+    fn status() -> i32 = "bv_chat_status"
+    fn read(mut out: [u8], offset: u64) -> u64 = "bv_chat_read"
+    fn drop() = "bv_chat_drop"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Provider { Bf16, OpenAI, Ollama, Grok, Hermes }
+
+pub fn Provider.dest(p: Provider) -> i32 {
+    match p {
+        .Bf16 => 2
+        .OpenAI => 3
+        .Ollama => 4
+        .Grok => 0
+        .Hermes => 1
+    }
+}
+
+pub fn Provider.name(p: Provider) -> str {
+    match p {
+        .Bf16 => "bf16.ai"
+        .OpenAI => "OpenAI"
+        .Ollama => "Ollama"
+        .Grok => "Grok"
+        .Hermes => "Hermes"
+    }
+}
+
+pub fn Provider.uses_key(p: Provider) -> bool { !(p is .Ollama) }
+
+/// True when the request leaves this computer.
+pub fn Provider.remote(p: Provider) -> bool {
+    match p {
+        .Bf16 | .OpenAI | .Grok => true
+        _ => false
+    }
+}
+
+@derive(std.Json)
+pub struct Message { pub role: str, pub content: str }
+
+@derive(std.Json)
+priv struct Completion {
+    model: str
+    messages: Vec<Message>
+    stream: bool
+    max_tokens: u64
+}
+
+/// Encodes a chat-completions request. Always sends an output limit.
+pub fn chat_body(model: str, move messages: Vec<Message>, stream: bool, max_tokens: u64) -> str {
+    let limit = if max_tokens == 0 { MAX_TOKENS } else { max_tokens }
+    std.json.encode(Completion { model: model.clone(), messages: move messages, stream, max_tokens: limit })
+}
+
+/// Reads the model names from a `GET /v1/models` reply.
+pub fn parse_models(raw: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let doc = std.json.Cursor.new(raw)
+    let list = doc.field("data")?
+    while list.next_elem()? is .Some(item) {
+        if item.opt_str("id")? is .Some(id) {
+            if !id.is_empty() && out.len() < 500 { out.push(id) }
+        }
+    }
+    out
+}
+
+pub struct ToolCall {
+    pub id: str = ""
+    pub name: str = ""
+    pub arguments: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct Usage { pub prompt: u64 = 0, pub completion: u64 = 0 }
+
+pub struct Stream {
+    pub text: str = ""
+    pub done: bool = false
+    pub bad: bool = false
+    pub finish: str = ""
+    pub usage: Usage = Usage {}
+    priv calls: Vec<ToolCall> = []
+    priv line: Vec<u8> = []
+    priv data: Vec<u8> = []
+}
+
+pub fn Stream.new() -> Stream { Stream {} }
+
+/// Feeds response bytes as they arrive. Events may be cut at any byte.
+pub fn Stream.feed(mut s: Stream, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if b == '\n' {
+            s.line_done()
+            s.line.clear()
+        } else if b != '\r' {
+            s.line.push(b)
+        }
+    }
+}
+
+/// Flushes whatever is left when the response ends without a final blank line.
+pub fn Stream.flush(mut s: Stream) {
+    if !s.line.is_empty() {
+        s.line_done()
+        s.line.clear()
+    }
+    if !s.data.is_empty() { s.dispatch() }
+}
+
+priv fn Stream.line_done(mut s: Stream) {
+    if s.line.is_empty() {
+        if !s.data.is_empty() { s.dispatch() }
+        return
+    }
+    if s.line[0] == ':' { return }
+    let n = s.line.len()
+    if n >= 5 && s.line[0] == 'd' && s.line[1] == 'a' && s.line[2] == 't' && s.line[3] == 'a' && s.line[4] == ':' {
+        let from: u64 = if n >= 6 && s.line[5] == ' ' { 6 } else { 5 }
+        if !s.data.is_empty() { s.data.push('\n') }
+        for i in from..n { s.data.push(s.line[i]) }
+    }
+}
+
+priv fn Stream.dispatch(mut s: Stream) {
+    let raw = std.text.from_utf8_lossy(s.data[..])
+    s.data.clear()
+    if raw.trim() == "[DONE]" {
+        s.done = true
+        return
+    }
+    s.apply(raw)
+}
+
+priv fn valid_json(raw: str) -> bool {
+    let c = std.json.Cursor.new(raw)
+    let ok: bool = try {
+        c.skip_value()?
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    ok && c.at_end()
+}
+
+priv fn Stream.merge_calls(mut s: Stream, calls: std.json.Cursor) fails { std.json.Bad } {
+    let it = calls
+    while it.next_elem()? is .Some(item) {
+        let at = item.u64_or("index", 0)?
+        if at > 64 { continue }
+        while s.calls.len() <= at { s.calls.push(ToolCall {}) }
+        if item.opt_str("id")? is .Some(id) {
+            if s.calls[at].id.is_empty() { s.calls[at].id = id }
+        }
+        if item.opt_field("function")? is .Some(f) {
+            if f.opt_str("name")? is .Some(name) { s.calls[at].name.push(name) }
+            if f.opt_field("arguments")? is .Some(arg) {
+                if arg.kind()? is .Str { s.calls[at].arguments.push(arg.as_str()?) }
+                else { s.calls[at].arguments.push(std.text.from_utf8_lossy(arg.raw()?)) }
+            }
+        }
+    }
+}
+
+priv fn Stream.apply(mut s: Stream, raw: str) {
+    if !valid_json(raw) {
+        s.bad = true
+        return
+    }
+    let doc = std.json.Cursor.new(raw)
+    let ok: bool = try {
+        if doc.opt_field("usage")? is .Some(u) {
+            s.usage = Usage { prompt: u.u64_or("prompt_tokens", 0)?, completion: u.u64_or("completion_tokens", 0)? }
+        }
+        if doc.opt_field("choices")? is .Some(found) {
+            let list = found
+            if list.next_elem()? is .Some(first) {
+                if first.opt_field("delta")? is .Some(delta) {
+                    if delta.opt_str("content")? is .Some(text) { s.text.push(text) }
+                    if delta.opt_field("tool_calls")? is .Some(calls) { s.merge_calls(calls)? }
+                }
+                if first.opt_str("finish_reason")? is .Some(reason) {
+                    if !reason.is_empty() { s.finish = reason }
+                }
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { s.bad = true }
+}
+
+/// Tool calls with a name and complete JSON arguments. A call cut off by Stop is dropped.
+pub fn Stream.tool_calls(s: Stream) -> Vec<ToolCall> {
+    let out: Vec<ToolCall> = []
+    for i in 0..s.calls.len() {
+        let name = s.calls[i].name.clone()
+        let args = s.calls[i].arguments.clone()
+        if name.is_empty() || !valid_json(args) { continue }
+        out.push(ToolCall { id: s.calls[i].id.clone(), name, arguments: args })
+    }
+    out
+}
+
+/// Own wording for every failure. The raw body is never shown.
+pub fn error_text(code: i32, provider: Provider) -> str {
+    match code {
+        -2 => "Reply too large. Ask for a shorter answer."
+        -3 => "Previous requests are closing. Try again."
+        -4 => "Check the API key and request size."
+        -5 => "The service stopped sending data. Keep what arrived."
+        401 | 403 => "Access denied. Check the API key."
+        402 => "No credit left for this service."
+        429 => "Rate limit reached. Try again later."
+        503 | 529 => "The model is busy. Try again in a moment."
+        _ => if code < 0 {
+            if provider is .Ollama { "Cannot reach Ollama on this computer." }
+            else { "Connection failed. Check the service." }
+        } else { "Request failed (HTTP $code)." }
+    }
+}
+
+/// One retry for a busy or rate-limited service, and only before any text arrived.
+pub fn retryable(code: i32, got_text: bool, retried: bool) -> bool {
+    if retried || got_text { return false }
+    match code {
+        429 | 503 | 529 => true
+        _ => false
+    }
+}
