@@ -1633,19 +1633,27 @@ priv fn chat(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     let back = v.style(ui.Style { bg: .Some(rgb(th.back)), clip_children: true })
     v.col("chat", ui.Box { w: fixed(w), h: .Fill, style: back }) { mut v =>
         fill(mut v, 0.0, 0.0, 1.0, s.h, rgb(th.line))
-        v.row("providers", ui.Box { w: .Fill, h: fixed(52.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 4.0 }) { mut v =>
+        v.row("providers", ui.Box { w: .Fill, h: fixed(52.0), align: .Center, pad: ui.Insets.xy(10.0, 0.0), gap: 3.0 }) { mut v =>
             fill(mut v, 0.0, 51.0, w, 1.0, rgb(th.line))
-            if p.waiting {
+            if p.settings {
+                put(mut v, "AI settings", 12.0, 26.0, 120.0, 14.0, 2, th.text)
+                v.space()
+                choice(th, mut v, "back", "Back", 54.0, 28.0, false, .ChatSettings)
+            } else if p.waiting {
                 put(mut v, "Waiting for $name...", 18.0, 26.0, w - 64.0, 13.0, 2, th.soft)
                 v.space()
             } else {
-                choice(th, mut v, "hermes", "Hermes", 74.0, 28.0, !p.grok, .ChatProvider(false))
-                choice(th, mut v, "grok", "Grok", 58.0, 28.0, p.grok, .ChatProvider(true))
+                choice(th, mut v, "hermes", "Hermes", 64.0, 28.0, !p.grok, .ChatProvider(false))
+                choice(th, mut v, "grok", "Grok", 52.0, 28.0, p.grok, .ChatProvider(true))
+                choice(th, mut v, "new", "New chat", 74.0, 28.0, false, .ChatNew)
+                choice(th, mut v, "settings", "Settings", 62.0, 28.0, false, .ChatSettings)
                 v.space()
-                choice(th, mut v, "new", "New chat", 78.0, 28.0, false, .ChatNew)
             }
             icon_button(th, mut v, "close", "Close chat", .Close, true, .ToggleChat)
         }
+        if p.settings {
+            ai_settings(th, s, mut v)
+        } else {
         let clip = v.style(ui.Style { clip_children: true })
         v.row("history", ui.Box { w: .Fill, h: fixed(h), style: clip }) { mut v =>
             if t.lines.is_empty() {
@@ -1700,12 +1708,122 @@ priv fn chat(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                 choice(th, mut v, "send", "Send", 58.0, 34.0, !t.draft.trim().is_empty(), .ChatSend)
             }
         }
+        }
         v.row("destination", ui.Box { w: .Fill, h: fixed(32.0) }) { mut v =>
-            let hint = if p.grok { "xAI API  /  Sends chat history to xAI" } else { "Local agent  /  Tools may run on your PC" }
-            let label = if t.error.is_empty() { hint } else { t.error.clone() }
-            put(mut v, label, 16.0, 12.0, w - 32.0, 12.0, 0, if t.error.is_empty() { th.muted } else { th.link })
+            let hint = if p.settings { destination(s.ai.provider) } else if p.grok { "xAI API  /  Sends chat history to xAI" } else { "Local agent  /  Tools may run on your PC" }
+            let label = if t.error.is_empty() || p.settings { hint } else { t.error.clone() }
+            put(mut v, label, 16.0, 12.0, w - 32.0, 12.0, 0, if t.error.is_empty() || p.settings { th.muted } else { th.link })
         }
     }
+}
+
+/// Where a request would go, shown in the panel footer.
+priv fn destination(p: Option<vault.ai.Provider>) -> str {
+    match p {
+        .None => "No provider chosen"
+        .Some(.Ollama) => "Stays on this computer"
+        .Some(.Bf16) => "Sends to bf16.ai"
+        .Some(.OpenAI) => "Sends to OpenAI"
+        .Some(.Grok) => "Sends to xAI"
+        .Some(.Hermes) => "Stays on this computer"
+    }
+}
+
+priv fn ai_settings(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let w = s.panes().info
+    let h = s.settings_h()
+    let p = s.chat
+    let rows = vault.chat.setting_rows(p, s.ai, s.ai_vault)
+    let total = rows.len().to_f32() * vault.chat.SETTING_H
+    let inner = w - 34.0
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("settings", ui.Box { w: .Fill, h: fixed(h), style: clip }) { mut v =>
+        let at = window_of(rows.len(), vault.chat.SETTING_H, p.settings_y, h)
+        v.list("list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                let row = rows[i]
+                v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.chat.SETTING_H), align: .Center, pad: ui.Insets { left: 12.0, right: 10.0 }, gap: 4.0 }) { mut v =>
+                    fill(mut v, 12.0, vault.chat.SETTING_H - 1.0, inner, 1.0, rgb(th.line))
+                    let mid = vault.chat.SETTING_H / 2.0
+                    match row {
+                        .Heading { text } => put(mut v, text, 12.0, mid, inner, 11.5, 2, th.muted)
+                        .Providers => {
+                            let cw = (inner - 8.0) / 3.0
+                            choice(th, mut v, "bf16", "bf16.ai", cw, 28.0, s.ai.is_chosen(vault.ai.Provider.Bf16), .AiProvider(vault.ai.Provider.Bf16))
+                            choice(th, mut v, "openai", "OpenAI", cw, 28.0, s.ai.is_chosen(vault.ai.Provider.OpenAI), .AiProvider(vault.ai.Provider.OpenAI))
+                            choice(th, mut v, "ollama", "Ollama", cw, 28.0, s.ai.is_chosen(vault.ai.Provider.Ollama), .AiProvider(vault.ai.Provider.Ollama))
+                        }
+                        .NoProvider => {
+                            let text = fit(mut v, "No provider chosen. Nothing is sent.", inner, 12.0, 0)
+                            put(mut v, text, 10.0, mid, inner, 12.0, 0, th.muted)
+                        }
+                        .Model => if s.ai.provider is .Some(provider) {
+                            let style = v.style(ui.Style { bg: .Some(rgb(th.page)), ..field_style(th) })
+                            v.field("model", "Model name", s.ai.model(provider), ui.FieldSpec { w: .Fill, h: fixed(30.0), style }, { move text => .AiModel { text } })
+                        }
+                        .Load => choice(th, mut v, "load", if p.loading_models { "Loading\u{2026}" } else { "Load models" }, 112.0, 28.0, p.loading_models, .AiLoadModels)
+                        .LoadStatus { text, bad } => {
+                            let shown = fit(mut v, text, inner, 12.0, 0)
+                            put(mut v, shown, 10.0, mid, inner, 12.0, 0, if bad { th.link } else { th.soft })
+                        }
+                        .ModelItem { at: _, name, chosen } => {
+                            let model = name.clone()
+                            let label = fit(mut v, model, inner, 12.5, if chosen { 2 } else { 0 })
+                            put(mut v, label, 10.0, mid, inner, 12.5, if chosen { 2 } else { 0 }, if chosen { th.link } else { th.text })
+                            v.on_click(.AiModel(model.clone()))
+                            v.describe_click_label("Use $model")
+                        }
+                        .Key => if s.ai.provider is .Some(provider) {
+                            let info = s.keys.get(provider)
+                            if std.os.linux() {
+                                let label = fit(mut v, "Set ${vault.keys.env_name(provider)}", inner - 58.0, 12.0, 1)
+                                put(mut v, label, 10.0, mid, inner - 58.0, 12.0, 1, th.text)
+                                v.space()
+                                put(mut v, if info.present { "Found" } else { "Not set" }, w - 60.0, mid, 48.0, 12.0, 0, if info.present { th.muted } else { th.link })
+                            } else {
+                                let shown = vault.keys.Info.label(info)
+                                let room = inner - (if info.present { 168.0 } else { 86.0 })
+                                let label = fit(mut v, shown, room, 12.0, 0)
+                                put(mut v, label, 10.0, mid, room, 12.0, 0, th.soft)
+                                v.space()
+                                if info.present { choice(th, mut v, "remove-key", "Remove key", 82.0, 28.0, false, .AiRemoveKey(provider)) }
+                                choice(th, mut v, "paste-key", "Paste key", 76.0, 28.0, false, .AiPasteKey(provider))
+                            }
+                        }
+                        .VaultScope => choice(th, mut v, "scope", "Only what I attach", inner, 28.0, !s.ai_vault.read, .AiVaultRead(false))
+                        .VaultRead => choice(th, mut v, "read-vault", "Let the AI read this vault", inner, 28.0, s.ai_vault.read, .AiVaultRead(true))
+                        .VaultHint => {
+                            let text = fit(mut v, "Saved for this vault, outside its folder.", inner, 11.5, 0)
+                            put(mut v, text, 10.0, mid, inner, 11.5, 0, th.muted)
+                        }
+                        .ExcludeInput => {
+                            let style = v.style(ui.Style { bg: .Some(rgb(th.page)), ..field_style(th) })
+                            v.field("exclude", "Add a folder", p.excluded_draft, ui.FieldSpec { w: .Fill, h: fixed(30.0), style }, { move text => .AiExcludedDraft { text } })
+                            v.on_key(.Enter, ui.Mods {}, .AiExcludeAdd)
+                            choice(th, mut v, "add-folder", "Add", 50.0, 28.0, false, .AiExcludeAdd)
+                        }
+                        .ExcludeItem { at: _, path } => {
+                            let folder = path.clone()
+                            let label = fit(mut v, folder, inner - 34.0, 12.5, 0)
+                            put(mut v, label, 10.0, mid, inner - 34.0, 12.5, 0, th.text)
+                            v.space()
+                            icon_button(th, mut v, "drop-folder", "Include folder again", .Close, true, .AiExcludeRemove(folder))
+                        }
+                        .ExcludeHint => {
+                            let text = fit(mut v, "Dot folders and ai: false notes stay out.", inner, 11.5, 0)
+                            put(mut v, text, 10.0, mid, inner, 11.5, 0, th.muted)
+                        }
+                        .Notice { text } => {
+                            let shown = fit(mut v, text, inner, 12.0, 0)
+                            put(mut v, shown, 10.0, mid, inner, 12.0, 0, th.link)
+                        }
+                    }
+                }
+            }
+        }
+        track(th, mut v, "scroll", .Settings, p.settings_y, total, h)
+    }
+    wheel(mut v, .Settings)
 }
 
 priv fn info(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
