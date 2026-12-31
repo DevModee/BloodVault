@@ -928,7 +928,32 @@ priv fn row_width(rows: Vec<Vec<Seg>>) -> f32 {
     w
 }
 
-priv fn Flow.props(mut f: Flow, text: str, mut fonts: Fonts) needs { Metrics } {
+/// A property as text, with the notes and the address it names as links.
+priv fn linked(value: str, look: Look, mut targets: Vec<Target>, known: |str| -> bool) -> Vec<Piece> {
+    if (value.starts_with("https://") || value.starts_with("http://")) && !value.contains(" ") {
+        return [Piece { text: value.clone(), look: Look { ink: .Link, link: add_target(mut targets, .Web(value.clone())), ..look } }]
+    }
+    let s = Spans { pieces: [], base: look }
+    let from: u64 = 0
+    let i: u64 = 0
+    while i + 1 < value.len() {
+        if value.byte(i) == '[' && value.byte(i + 1) == '[' {
+            let end = vault.scan.wikilink_end(value, i)
+            if end > 0 {
+                s.add(value[from..i].clone(), look)
+                s.wiki(value[i + 2..end - 2].clone(), mut targets, known)
+                from = end
+                i = end
+                continue
+            }
+        }
+        i += 1
+    }
+    s.add(value[from..value.len()].clone(), look)
+    move s.pieces
+}
+
+priv fn Flow.props(mut f: Flow, text: str, mut fonts: Fonts, known: |str| -> bool) needs { Metrics } {
     let all = vault.scan.fields(text)
     if all.is_empty() { return }
     for p in all {
@@ -944,7 +969,7 @@ priv fn Flow.props(mut f: Flow, text: str, mut fonts: Fonts) needs { Metrics } {
                 let link = add_target(mut f.page.targets, .Tag(name.clone()))
                 pieces.push(Piece { text: "#$name", look: Look { ink: .Tag, link, ..look } })
             }
-        } else if !p.value.is_empty() { pieces.push(Piece { text: p.value.clone(), look }) }
+        } else if !p.value.is_empty() { pieces = linked(p.value, look, mut f.page.targets, known) }
         let rows = wrap(pieces, std.num.max(f.right - f.left - 140.0, 80.0), mut fonts)
         let first = true
         for segs in move rows {
@@ -994,7 +1019,7 @@ pub fn build_with(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool,
 pub fn render(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool, shot: |str| -> Option<Shot>, ix: vault.index.Index, today: str, skipped: u64, origin: u32 = vault.index.NONE, extra: Extra = Extra {}) -> Page needs { Metrics } {
     let f = Flow { right: width }
     let base = vault.scan.body_start(text)
-    if base > 0 { f.props(text, mut fonts) }
+    if base > 0 { f.props(text, mut fonts, known) }
     let (visible, notes) = vault.reading.visible(text[base..text.len()].clone())
     let (body, inner) = mask(visible)
     let depth: u64 = 0

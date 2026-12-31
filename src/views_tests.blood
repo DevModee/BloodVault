@@ -254,3 +254,19 @@ test "the selection moves to a note of its own and leaves a link" {
         assert s.tabs[i].buf.text.contains("Details")
     }
 }
+
+test "links in the properties of a note open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Dune.md", "---\nauthor: \"[[Herbert|Frank]]\"\nsite: https://example.org/a\nnote: see [[Herbert]] first\nodd: \"[[\"\n---\nText\n")?
+        put(root, "Herbert.md", "Writer\n")?
+        let s = start(root)?
+        send(mut s, .Open { path: "Dune.md", fresh: false, line: .None })
+        assert rows(s)[0] == "author|Frank" && rows(s)[2] == "note|see|Herbert|first" && rows(s)[3] == "odd|[["
+        follow(mut s, "https://example.org/a")
+        follow(mut s, "Frank")
+        assert s.active_path() == "Herbert.md"
+    }
+}
