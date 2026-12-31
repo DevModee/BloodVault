@@ -1,0 +1,218 @@
+/// AI settings kept on this computer, never inside a vault, and the vault read permission.
+/// No key is ever part of these settings.
+namespace vault.settings
+
+pub const DEFAULT_BF16_MODEL: str = "deepseek/deepseek-v4.1-flash-uncensored"
+pub const DEFAULT_OPENAI_MODEL: str = "gpt-4o-mini"
+pub const DEFAULT_OLLAMA_MODEL: str = "llama3.2"
+pub const MAX_MODEL_BYTES: u64 = 200
+pub const MAX_EXCLUDED: u64 = 100
+
+@derive(Eq, Show)
+pub struct Settings {
+    pub provider: Option<vault.ai.Provider> = .None
+    pub bf16_model: str = DEFAULT_BF16_MODEL
+    pub openai_model: str = DEFAULT_OPENAI_MODEL
+    pub ollama_model: str = DEFAULT_OLLAMA_MODEL
+}
+
+pub fn default_model(p: vault.ai.Provider) -> str {
+    match p {
+        .Bf16 => DEFAULT_BF16_MODEL
+        .OpenAI => DEFAULT_OPENAI_MODEL
+        .Ollama => DEFAULT_OLLAMA_MODEL
+        .Grok => "grok-4.7"
+        .Hermes => "hermes-agent"
+    }
+}
+
+priv fn tidy_model(text: str) -> str {
+    let cut = text.trim()
+    if cut.is_empty() { return "" }
+    if cut.len() <= MAX_MODEL_BYTES { return cut.clone() }
+    let end = std.text.floor_char_boundary(cut, MAX_MODEL_BYTES)
+    cut[0..end].trim().clone()
+}
+
+pub fn Settings.is_chosen(s: Settings, p: vault.ai.Provider) -> bool {
+    match s.provider {
+        .Some(x) => x == p
+        .None => false
+    }
+}
+
+/// The model to send for `p`, with the default filled in when the field is blank.
+pub fn Settings.model(s: Settings, p: vault.ai.Provider) -> str {
+    let stored = match p {
+        .Bf16 => s.bf16_model.clone()
+        .OpenAI => s.openai_model.clone()
+        .Ollama => s.ollama_model.clone()
+        _ => ""
+    }
+    if stored.is_empty() { default_model(p) } else { stored }
+}
+
+pub fn Settings.set_model(mut s: Settings, p: vault.ai.Provider, text: str) {
+    let clean = tidy_model(text)
+    match p {
+        .Bf16 => s.bf16_model = clean
+        .OpenAI => s.openai_model = clean
+        .Ollama => s.ollama_model = clean
+        _ => {}
+    }
+}
+
+pub fn provider_slug(p: Option<vault.ai.Provider>) -> str {
+    match p {
+        .Some(.Bf16) => "bf16"
+        .Some(.OpenAI) => "openai"
+        .Some(.Ollama) => "ollama"
+        _ => ""
+    }
+}
+
+pub fn provider_from(slug: str) -> Option<vault.ai.Provider> {
+    if slug == "bf16" { .Some(.Bf16) }
+    else if slug == "openai" { .Some(.OpenAI) }
+    else if slug == "ollama" { .Some(.Ollama) }
+    else { .None }
+}
+
+pub fn encode_settings(s: Settings) -> str {
+    "{\"provider\":${std.json.encode(provider_slug(s.provider))},\"bf16_model\":${std.json.encode(s.bf16_model)},\"openai_model\":${std.json.encode(s.openai_model)},\"ollama_model\":${std.json.encode(s.ollama_model)}}\n"
+}
+
+/// Reads settings written by [[encode_settings]]. Anything damaged falls back to the defaults.
+pub fn decode_settings(raw: str) -> Settings {
+    let provider: Option<vault.ai.Provider> = .None
+    let bf16 = DEFAULT_BF16_MODEL
+    let openai = DEFAULT_OPENAI_MODEL
+    let ollama = DEFAULT_OLLAMA_MODEL
+    let ok: bool = try {
+        let c = std.json.Cursor.new(raw)
+        provider = provider_from(c.str_or("provider", "")?)
+        let a = tidy_model(c.str_or("bf16_model", "")?)
+        if !a.is_empty() { bf16 = move a }
+        let b = tidy_model(c.str_or("openai_model", "")?)
+        if !b.is_empty() { openai = move b }
+        let d = tidy_model(c.str_or("ollama_model", "")?)
+        if !d.is_empty() { ollama = move d }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return Settings {} }
+    Settings { provider, bf16_model: move bf16, openai_model: move openai, ollama_model: move ollama }
+}
+
+/// Permission for one vault. It starts off: the AI reads only what is attached.
+@derive(Eq, Show)
+pub struct VaultAi {
+    pub read: bool = false
+    pub excluded: Vec<str> = []
+}
+
+/// Normalizes a folder the user wants left out of AI use.
+pub fn clean_folder(raw: str) -> Option<str> {
+    let text = std.text.replace_ascii_byte(raw.trim(), '\\', '/')
+    if text.is_empty() || text.starts_with("/") { return .None }
+    let cut = text.clone()
+    while cut.ends_with("/") { cut = cut[0..cut.len() - 1].clone() }
+    if cut.is_empty() { return .None }
+    vault.path.clean(cut)
+}
+
+@derive(Copy, Eq, Show)
+pub enum AddResult { Added, Duplicate, Invalid, Full }
+
+/// Adds a folder to the exclusion list. Returns why it was not added, if it was not.
+pub fn add_exclusion(mut v: VaultAi, raw: str) -> AddResult {
+    let folder = clean_folder(raw) ?? return .Invalid
+    for item in v.excluded {
+        if std.text.eq_ignore_ascii_case(item, folder) { return .Duplicate }
+    }
+    if v.excluded.len() >= MAX_EXCLUDED { return .Full }
+    v.excluded.push(folder)
+    .Added
+}
+
+pub fn remove_exclusion(mut v: VaultAi, folder: str) -> bool {
+    for i in 0..v.excluded.len() {
+        if std.text.eq_ignore_ascii_case(v.excluded[i], folder) {
+            try { let _ = v.excluded.swap_remove(i)? } catch { std.NotFound => return false }
+            return true
+        }
+    }
+    false
+}
+
+pub fn encode_vault(v: VaultAi) -> str {
+    let out = "{\"read\":${v.read},\"excluded\":["
+    for i in 0..v.excluded.len() {
+        if i > 0 { out.push(",") }
+        out.push(std.json.encode(v.excluded[i]))
+    }
+    out.push("]}\n")
+    out
+}
+
+/// Reads the permission and exclusions of one vault. Damaged values fall back to off.
+pub fn decode_vault(raw: str) -> VaultAi {
+    let out = VaultAi {}
+    let ok: bool = try {
+        let c = std.json.Cursor.new(raw)
+        let read = c.bool_or("read", false)?
+        let list: Vec<str> = []
+        if c.opt_field("excluded")? is .Some(arr) {
+            let items = arr
+            while items.next_elem()? is .Some(item) {
+                if list.len() >= MAX_EXCLUDED { break }
+                let text = item.as_str()?
+                let folder = clean_folder(text) ?? continue
+                let dup = for old in list { if std.text.eq_ignore_ascii_case(old, folder) { break true } } else { false }
+                if !dup { list.push(move folder) }
+            }
+        }
+        out.read = read
+        out.excluded = move list
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return VaultAi {} }
+    out
+}
+
+/// True when any folder along `path` starts with a dot.
+pub fn dot_folder(path: str) -> bool {
+    for part in path.split("/") {
+        if part.starts_with(".") { return true }
+    }
+    false
+}
+
+/// True when the note is inside one of the folders the user excluded.
+pub fn in_folder(path: str, folders: Vec<str>) -> bool {
+    for folder in folders {
+        if path.len() < folder.len() || !path.is_char_boundary(folder.len()) { continue }
+        if !std.text.eq_ignore_ascii_case(path[0..folder.len()], folder) { continue }
+        if path.len() == folder.len() || path.byte(folder.len()) == '/' { return true }
+    }
+    false
+}
+
+/// True when the frontmatter asks the AI to leave this note alone (`ai: false`).
+pub fn ai_false(text: str) -> bool {
+    for field in vault.scan.fields(text) {
+        if std.text.eq_ignore_ascii_case(field.key, "ai") && std.text.eq_ignore_ascii_case(field.value.trim(), "false") {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether the AI may search, read, suggest or include `path` with `text` in context.
+pub fn excluded(path: str, text: str, folders: Vec<str>) -> bool {
+    if dot_folder(path) || in_folder(path, folders) { return true }
+    ai_false(text)
+}

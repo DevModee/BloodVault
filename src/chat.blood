@@ -25,6 +25,20 @@ pub struct Panel {
     pub waiting: bool = false
     priv queued: bool = false
     priv discard: bool = false
+    /// Settings are showing in place of the conversation.
+    pub settings: bool = false
+    pub settings_y: f32 = 0.0
+    /// Models returned by the last successful list request.
+    pub models: Vec<str> = []
+    pub models_for: Option<vault.ai.Provider> = .None
+    pub models_error: str = ""
+    pub loading_models: bool = false
+    /// Feedback from key and folder actions. Never holds a key.
+    pub notice: str = ""
+    pub excluded_draft: str = ""
+    priv fetch_provider: Option<vault.ai.Provider> = .None
+    priv queued_models: bool = false
+    priv models_retried: bool = false
 }
 
 pub fn Panel.new() -> Panel { Panel {} }
@@ -34,7 +48,30 @@ pub fn Panel.clear(mut p: Panel) {
 }
 
 pub fn Panel.reset(mut p: Panel) {
-    p = Panel { discard: p.waiting || p.discard }
+    p = Panel { discard: p.waiting || p.discard || p.loading_models || p.queued_models }
+}
+
+/// One request at a time: chat and the model list share the transport.
+pub fn Panel.busy(p: Panel) -> bool { p.waiting || p.loading_models || p.queued_models }
+
+pub fn Panel.toggle_settings(mut p: Panel) {
+    p.settings = !p.settings
+    p.settings_y = 0.0
+    p.notice = ""
+    if !p.settings { p.excluded_draft = "" }
+}
+
+/// Asks for the model list only when the user presses Load models.
+pub fn Panel.load_models(mut p: Panel, provider: vault.ai.Provider) {
+    if p.busy() { return }
+    p.models = []
+    p.models_for = .None
+    p.models_error = ""
+    p.notice = ""
+    p.fetch_provider = .Some(provider)
+    p.loading_models = true
+    p.queued_models = true
+    p.models_retried = false
 }
 
 pub fn Panel.choose(mut p: Panel, grok: bool) {
@@ -69,7 +106,7 @@ priv fn Thread.question(t: Thread) -> str {
 }
 
 pub fn Panel.submit(mut p: Panel) {
-    if !p.open || p.waiting || p.active.draft.trim().is_empty() { return }
+    if !p.open || p.busy() || p.active.draft.trim().is_empty() { return }
     if p.active.draft.len() > 8192 { p.active.error = "Keep the message under 8 KiB."; return }
     if p.active.history.len() >= 80 { p.active.error = "40 replies. Start a new chat."; return }
     p.active.error = ""
@@ -148,7 +185,123 @@ priv fn Panel.begin(mut p: Panel) needs { std.sys.Env, vault.ai.Transport } {
     if code != 0 { p.finish(code, "") }
 }
 
+priv fn Panel.begin_models(mut p: Panel) needs { std.sys.Env, ui.desktop.CredentialHost, vault.ai.Transport } {
+    p.queued_models = false
+    let chosen = p.fetch_provider
+    if chosen is .None { p.loading_models = false; return }
+    let provider = chosen ?? vault.ai.Provider.Bf16
+    let key = vault.keys.read(provider) catch { e => {
+        p.models_error = vault.keys.read_error(e)
+        p.loading_models = false
+        p.fetch_provider = .None
+        return
+    } }
+    if provider.uses_key() && key is .None {
+        p.models_error = vault.keys.absent_text(provider)
+        p.loading_models = false
+        p.fetch_provider = .None
+        return
+    }
+    let text = key ?? ""
+    let code = vault.ai.Transport.get(provider.dest(), 0, vault.ai.IDLE_MS, std.bytes.of_str(text).view_of())
+    if code != 0 { p.finish_models(code, "") }
+}
+
+pub fn Panel.finish_models(mut p: Panel, code: i32, raw: str) {
+    if !p.loading_models { return }
+    let provider = p.fetch_provider ?? vault.ai.Provider.Bf16
+    if code != 200 {
+        if vault.ai.retryable(code, false, p.models_retried) {
+            p.models_retried = true
+            p.queued_models = true
+            return
+        }
+        p.models_error = vault.ai.error_text(code, provider)
+        p.loading_models = false
+        p.queued_models = false
+        p.fetch_provider = .None
+        return
+    }
+    let list = vault.ai.parse_models(raw) catch { std.json.Bad { .. } => {
+        p.models_error = "Invalid reply from the service."
+        p.loading_models = false
+        p.queued_models = false
+        p.fetch_provider = .None
+        return
+    } }
+    if list.is_empty() { p.models_error = "The service listed no models." }
+    p.models = move list
+    p.models_for = .Some(provider)
+    p.loading_models = false
+    p.queued_models = false
+    p.fetch_provider = .None
+}
+
 pub const LINE_H: f32 = 22.0
+pub const SETTING_H: f32 = 38.0
+
+/// One row of the AI settings screen. Text and backgrounds are painted before children.
+@derive(Eq, Show)
+pub enum Setting {
+    Heading { text: str }
+    Providers
+    NoProvider
+    Model
+    Load
+    LoadStatus { text: str, bad: bool }
+    ModelItem { at: u64, name: str, chosen: bool }
+    Key
+    VaultScope
+    VaultRead
+    VaultHint
+    ExcludeInput
+    ExcludeItem { at: u64, path: str }
+    ExcludeHint
+    Notice { text: str }
+}
+
+/// The rows of the settings screen, in order.
+pub fn setting_rows(p: Panel, settings: vault.settings.Settings, vault_ai: vault.settings.VaultAi) -> Vec<Setting> {
+    let rows: Vec<Setting> = []
+    rows.push(.Heading { text: "Provider" })
+    rows.push(.Providers)
+    let closed = settings.provider is .None
+    if closed {
+        rows.push(.NoProvider)
+    } else if settings.provider is .Some(provider) {
+        rows.push(.Heading { text: "Model" })
+        rows.push(.Model)
+        rows.push(.Load)
+        if p.loading_models {
+            rows.push(.LoadStatus { text: "Loading models\u{2026}", bad: false })
+        } else if !p.models_error.is_empty() {
+            rows.push(.LoadStatus { text: p.models_error.clone(), bad: true })
+        }
+        if p.models_for == settings.provider {
+            for i in 0..p.models.len() {
+                let name = p.models[i].clone()
+                let chosen = settings.model(provider) == name
+                rows.push(.ModelItem { at: i, name, chosen })
+            }
+        }
+        if provider.uses_key() { rows.push(.Key) }
+    }
+    rows.push(.Heading { text: "Vault access" })
+    rows.push(.VaultScope)
+    rows.push(.VaultRead)
+    rows.push(.VaultHint)
+    rows.push(.Heading { text: "Excluded folders" })
+    rows.push(.ExcludeInput)
+    if vault_ai.excluded.is_empty() {
+        rows.push(.ExcludeHint)
+    } else {
+        for i in 0..vault_ai.excluded.len() {
+            rows.push(.ExcludeItem { at: i, path: vault_ai.excluded[i].clone() })
+        }
+    }
+    if !p.notice.is_empty() { rows.push(.Notice { text: p.notice.clone() }) }
+    rows
+}
 
 pub struct Line { pub message: u64, pub heading: bool, pub text: str }
 
@@ -182,18 +335,33 @@ pub fn Thread.layout(mut t: Thread, width: f32, h: f32) -> bool needs { vault.pa
 }
 
 /// Called between frames. An idle panel does no work and makes no requests.
-pub fn Panel.poll(mut p: Panel) -> bool needs { std.sys.Env, vault.ai.Transport } {
+pub fn Panel.poll(mut p: Panel) -> bool needs { std.sys.Env, ui.desktop.CredentialHost, vault.ai.Transport } {
     if p.discard { vault.ai.Transport.drop(); p.discard = false }
-    if !p.waiting { return false }
-    if p.queued { p.begin(); return true }
-    let code = vault.ai.Transport.status()
-    if code == 0 { return false }
-    defer vault.ai.Transport.drop()
-    if code != 200 { p.finish(code, ""); return true }
-    let buf = std.bytes.Bytes.zeroed(524288)
-    let out: [u8] = buf.slice_mut(0u64, 524288u64)
-    let n = vault.ai.Transport.read(mut out, 0u64)
-    let bytes = buf.into_vec()
-    p.finish(code, std.text.from_utf8_lossy(bytes[0..n]))
-    true
+    if p.waiting {
+        if p.queued { p.begin(); return true }
+        let code = vault.ai.Transport.status()
+        if code == 0 { return false }
+        defer vault.ai.Transport.drop()
+        if code != 200 { p.finish(code, ""); return true }
+        let buf = std.bytes.Bytes.zeroed(524288)
+        let out: [u8] = buf.slice_mut(0u64, 524288u64)
+        let n = vault.ai.Transport.read(mut out, 0u64)
+        let bytes = buf.into_vec()
+        p.finish(code, std.text.from_utf8_lossy(bytes[0..n]))
+        return true
+    }
+    if p.loading_models {
+        if p.queued_models { p.begin_models(); return true }
+        let code = vault.ai.Transport.status()
+        if code == 0 { return false }
+        defer vault.ai.Transport.drop()
+        if code != 200 { p.finish_models(code, ""); return true }
+        let buf = std.bytes.Bytes.zeroed(524288)
+        let out: [u8] = buf.slice_mut(0u64, 524288u64)
+        let n = vault.ai.Transport.read(mut out, 0u64)
+        let bytes = buf.into_vec()
+        p.finish_models(code, std.text.from_utf8_lossy(bytes[0..n]))
+        return true
+    }
+    false
 }

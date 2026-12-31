@@ -39,7 +39,7 @@ pub enum Mode { Read, Write, Split }
 pub enum Side { Files, Tags }
 
 @derive(Copy, Eq, Show)
-pub enum Area { Tree, Edit, Read, Backs, Tasks, Chat }
+pub enum Area { Tree, Edit, Read, Backs, Tasks, Chat, Settings }
 
 @derive(Eq, Show)
 pub enum Op {
@@ -101,6 +101,16 @@ pub enum Msg {
     ChatStop
     ChatNew
     ChatCopy { at: u64 }
+    ChatSettings
+    AiProvider { provider: vault.ai.Provider }
+    AiModel { text: str }
+    AiLoadModels
+    AiPasteKey { provider: vault.ai.Provider }
+    AiRemoveKey { provider: vault.ai.Provider }
+    AiVaultRead { read: bool }
+    AiExcludedDraft { text: str }
+    AiExcludeAdd
+    AiExcludeRemove { path: str }
     ShowSide { side: Side }
     Fold { path: str }
     Filter { tag: str }
@@ -247,6 +257,13 @@ pub enum Job {
     Theme
     /// Open the repository if asked to, and write down when to ask again.
     Star { reply: StarReply }
+    /// Write down the AI settings, which never hold a key.
+    AiSettings
+    /// Write down the permission and exclusions of the open vault.
+    AiVault
+    /// Read the clipboard into the key store.
+    AiPasteKey { provider: vault.ai.Provider }
+    AiRemoveKey { provider: vault.ai.Provider }
     Quit
 }
 
@@ -376,6 +393,9 @@ pub struct State {
     pub side_open: bool = true
     pub info_open: bool = true
     pub chat: vault.chat.Panel = vault.chat.Panel.new()
+    pub ai: vault.settings.Settings = vault.settings.Settings {}
+    pub ai_vault: vault.settings.VaultAi = vault.settings.VaultAi {}
+    pub keys: vault.keys.Status = vault.keys.Status.empty()
     pub opened: std.Set<str> = std.Set.new()
     pub filter: Option<str> = .None
     pub tree: Vec<Node> = []
@@ -1129,6 +1149,9 @@ pub fn State.dirty_tabs(s: State) -> u64 {
 
 pub fn State.chat_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 176.0) }
 
+/// The settings screen takes the place of the conversation, attachment and compose rows.
+pub fn State.settings_h(s: State) -> f32 { s.chat_h() + 92.0 }
+
 /// Keys of the fields the app focuses, as `vault.view` nests them.
 priv fn chat_id() -> ui.Id { ui.key("root").child("frame").child("main").child("chat").child("compose").child("message") }
 priv fn center_id() -> ui.Id { ui.key("root").child("frame").child("main").child("center") }
@@ -1460,6 +1483,10 @@ priv fn State.scroll(mut s: State, area: Area, by: f32) {
     match area {
         .Tree => s.tree_y = clamp(s.tree_y + by, s.tree_len().to_f32() * TREE_H + 12.0 - s.tree_view_h())
         .Chat => s.chat.active.y = clamp(s.chat.active.y + by, s.chat.active.height() - s.chat_h())
+        .Settings => {
+            let rows = vault.chat.setting_rows(s.chat, s.ai, s.ai_vault).len()
+            s.chat.settings_y = clamp(s.chat.settings_y + by, rows.to_f32() * vault.chat.SETTING_H - s.settings_h())
+        }
         .Backs => s.backs_y = clamp(s.backs_y + by, s.back_rows().to_f32() * BACK_H + 12.0 - s.backs_view_h())
         .Tasks => {
             let view = s.tasks_view_h()
@@ -1650,6 +1677,52 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChatCopy(at) => if at < s.chat.active.history.len() && at % 2 == 1 {
             s.jobs.push(.Copy(s.chat.active.history[at].content.clone()))
         }
+        .ChatSettings => {
+            s.chat.toggle_settings()
+            if !s.chat.settings { cmds.focus(chat_id()) }
+        }
+        .AiProvider(provider) => if !s.chat.busy() {
+            s.ai.provider = if s.ai.provider == .Some(provider) { .None } else { .Some(provider) }
+            s.chat.models = []
+            s.chat.models_for = .None
+            s.chat.models_error = ""
+            s.chat.notice = ""
+            s.chat.settings_y = 0.0
+            s.jobs.push(.AiSettings)
+        }
+        .AiModel(text) => if s.ai.provider is .Some(provider) && !s.chat.busy() {
+            s.ai.set_model(provider, text)
+            s.jobs.push(.AiSettings)
+        }
+        .AiLoadModels => if s.ai.provider is .Some(provider) && !s.chat.busy() {
+            s.chat.load_models(provider)
+        }
+        .AiPasteKey(provider) => if !s.chat.busy() {
+            s.chat.notice = ""
+            s.jobs.push(.AiPasteKey { provider })
+        }
+        .AiRemoveKey(provider) => if !s.chat.busy() {
+            s.chat.notice = ""
+            s.jobs.push(.AiRemoveKey { provider })
+        }
+        .AiVaultRead(read) => if s.ai_vault.read != read {
+            s.ai_vault.read = read
+            s.jobs.push(.AiVault)
+        }
+        .AiExcludedDraft(text) => { s.chat.excluded_draft = text }
+        .AiExcludeAdd => {
+            let raw = std.mem.replace(mut s.chat.excluded_draft, "")
+            match vault.settings.add_exclusion(mut s.ai_vault, raw) {
+                .Added => { s.jobs.push(.AiVault); s.chat.notice = "Folder excluded." }
+                .Duplicate => s.chat.notice = "That folder is already excluded."
+                .Invalid => s.chat.notice = "Write a folder inside this vault."
+                .Full => s.chat.notice = "Too many excluded folders."
+            }
+        }
+        .AiExcludeRemove(path) => if vault.settings.remove_exclusion(mut s.ai_vault, path) {
+            s.jobs.push(.AiVault)
+            s.chat.notice = "Folder included again."
+        }
         .ShowSide(side) => { s.side = side; s.filter = .None; s.tree_y = 0.0 }
         .Fold(path) => {
             if !s.opened.remove(path) { let _ = s.opened.insert(path) }
@@ -1739,7 +1812,10 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         } else if s.results.hits.is_empty() {
             if s.new_name() is .Some(rel) { s.palette = .None; s.jobs.push(.Create { path: rel, text: "", cursor: .None }) }
         } else { s.pick(s.sel, fresh) }
-        .Escape => if s.leave_overlay() { s.focus_editor(mut cmds) }
+        .Escape => if s.chat.open && s.chat.settings {
+            s.chat.toggle_settings()
+            cmds.focus(chat_id())
+        } else if s.leave_overlay() { s.focus_editor(mut cmds) }
         .Find => if !s.tabs.is_empty() && s.dialog is .None {
             if s.find is .None {
                 let i = s.active
@@ -1903,6 +1979,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
     let (total, view): (f32, f32) = match area {
         .Tree => (s.tree_len().to_f32() * TREE_H, s.tree_view_h())
         .Chat => (s.chat.active.height(), s.chat_h())
+        .Settings => (vault.chat.setting_rows(s.chat, s.ai, s.ai_vault).len().to_f32() * vault.chat.SETTING_H, s.settings_h())
         .Backs => (s.back_rows().to_f32() * BACK_H, s.backs_view_h())
         .Tasks => (if s.tasks is .Some(b) { b.rows.len().to_f32() * TASK_H } else { return }, s.tasks_view_h())
         .Edit => if s.tabs.is_empty() { return } else { (s.tabs[s.active].edit_h(), s.panes().h) }
@@ -1911,6 +1988,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
     let now: f32 = match area {
         .Tree => s.tree_y
         .Chat => s.chat.active.y
+        .Settings => s.chat.settings_y
         .Backs => s.backs_y
         .Tasks => if s.tasks is .Some(b) { b.y } else { return }
         .Edit => s.tabs[s.active].edit_y
@@ -1956,6 +2034,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         ("tasks", "Show the tasks of the vault", "Ctrl+Shift+L"),
         ("graph", "Show the graph", "Ctrl+G"),
         ("chat", "Show or hide chat with Hermes or Grok", "Ctrl+Shift+J"),
+        ("ai-settings", "AI settings", ""),
     ]
     if !s.tabs.is_empty() {
         out.push(("history", "Recover a previous version of this note", ""))
@@ -1994,6 +2073,7 @@ priv fn command_msg(id: str) -> Msg {
         "tasks" => .ToggleTasks
         "graph" => .ToggleGraph
         "chat" => .ToggleChat
+        "ai-settings" => .ChatSettings
         "mode" => .ToggleMode
         "split" => .SetMode(.Split)
         "task" => .ToggleTask

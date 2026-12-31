@@ -1,0 +1,98 @@
+namespace vault.keys.tests
+
+test "keys trim, cap and show only their last four characters" {
+    assert vault.keys.clean("  sk-abcdef  ") is .Some(key) && key == "sk-abcdef"
+    assert vault.keys.clean("").is_none()
+    assert vault.keys.clean("   ").is_none()
+    assert vault.keys.clean("a b").is_none()
+    assert vault.keys.clean("key\twith").is_none()
+    assert vault.keys.clean("ñandú").is_none()
+    let long = "x".repeat(2049)
+    assert vault.keys.clean(long).is_none()
+    let exact = "x".repeat(2048)
+    assert vault.keys.clean(exact) is .Some(ok) && ok.len() == 2048
+    assert vault.keys.last4("sk-abcdef") == "cdef"
+    assert vault.keys.last4("abcd") == "abcd"
+    assert vault.keys.last4("abc") == "abc"
+    let full = vault.keys.Info { present: true, last4: "wxyz" }
+    assert full.label() == "Key ending in wxyz" && !full.label().contains("sk-")
+    assert vault.keys.Info {}.label() == "No key"
+    assert vault.keys.env_name(.Bf16) == "BLOODVAULT_BF16_KEY"
+    assert vault.keys.env_name(.OpenAI) == "BLOODVAULT_OPENAI_KEY"
+    assert vault.keys.env_name(.Grok) == "XAI_API_KEY"
+    assert vault.keys.env_name(.Hermes) == "BLOODVAULT_HERMES_KEY"
+    assert vault.keys.env_name(.Ollama).is_empty()
+    assert vault.keys.absent_text(.Ollama).is_empty()
+    if vault.keys.store_available() {
+        assert vault.keys.absent_text(.Bf16) == "Paste a key first."
+    } else {
+        assert vault.keys.absent_text(.Bf16).contains("BLOODVAULT_BF16_KEY")
+    }
+    assert !vault.keys.read_error(.Denied).is_empty()
+    assert !vault.keys.save_error(.Invalid).is_empty()
+    assert !vault.keys.remove_error(.Store).is_empty()
+}
+
+test "keys are stored, read, described and removed through the credential host" {
+    if !vault.keys.store_available() { return }
+    provide { std.sys.Host, ui.desktop.CredentialHost.Memory } {
+        let key = "sk-bf16-secret-987654"
+        assert (vault.keys.read(.Bf16)?) is .None
+        let before = vault.keys.info(.Bf16)?
+        assert !before.present
+        vault.keys.save(.Bf16, "  $key  ")?
+        assert ui.desktop.MemoryCredentialCtrl.contains(vault.keys.SERVICE, "bf16.ai")
+        let got = vault.keys.read(.Bf16)?
+        assert got is .Some(text) && text == key
+        let info = vault.keys.info(.Bf16)?
+        assert info.present && info.last4 == "7654"
+        assert info.label() == "Key ending in 7654" && !info.label().contains("secret")
+        let (ok_info, ok_err) = vault.keys.info_or(.Bf16)
+        assert ok_info.present && ok_info.last4 == "7654" && ok_err.is_empty()
+        assert (vault.keys.read(.OpenAI)?) is .None
+        vault.keys.save(.OpenAI, "sk-openai-other-1111")?
+        assert ui.desktop.MemoryCredentialCtrl.count() == 2
+        vault.keys.remove(.Bf16)?
+        assert !ui.desktop.MemoryCredentialCtrl.contains(vault.keys.SERVICE, "bf16.ai")
+        assert (vault.keys.read(.Bf16)?) is .None
+        vault.keys.remove(.Bf16)?
+        assert ui.desktop.MemoryCredentialCtrl.count() == 1
+
+        // Store failures keep their own wording and never leak the key.
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(ui.desktop.CredentialError.AccessDenied))
+        let save_msg = ""
+        vault.keys.save(.Bf16, key) catch { e => save_msg = vault.keys.save_error(e) }
+        assert save_msg == "Access to the key store was denied."
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(ui.desktop.CredentialError.Unsupported))
+        let read_msg = ""
+        let none_key = vault.keys.read(.Bf16) catch { e => { read_msg = vault.keys.read_error(e); .None } }
+        assert none_key is .None && read_msg == "This system has no key store."
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(ui.desktop.CredentialError.AccessDenied))
+        let (info, err) = vault.keys.info_or(.OpenAI)
+        assert !info.present && err == "Access to the key store was denied."
+        ui.desktop.MemoryCredentialCtrl.set_next_error(.Some(ui.desktop.CredentialError.AccessDenied))
+        let remove_msg = ""
+        vault.keys.remove(.OpenAI) catch { e => remove_msg = vault.keys.remove_error(e) }
+        assert remove_msg == "Access to the key store was denied."
+        assert (try vault.keys.save(.Bf16, "bad key")) is .Err(.Invalid)
+    }
+}
+
+test "the Windows credential store keeps and removes a key" {
+    if !std.os.windows() { return }
+    provide { vault.keys.Native, vault.keys.Store.Windows } {
+        let service = "BloodVaultTests"
+        let account = "roundtrip"
+        let _ = try ui.desktop.CredentialHost.delete(service, account)
+        let key = "bv-roundtrip-secret-4321"
+        ui.desktop.CredentialHost.set(service, account, std.bytes.of_str(key).view_of())?
+        let got = ui.desktop.CredentialHost.get(service, account)?
+        assert got.len() == key.len() && std.text.from_utf8_lossy(got.view_of()) == key
+        ui.desktop.CredentialHost.delete(service, account)?
+        assert (try ui.desktop.CredentialHost.get(service, account)) is .Err(.NotFound)
+        assert (try ui.desktop.CredentialHost.delete(service, account)) is .Err(.NotFound)
+        assert (try ui.desktop.CredentialHost.get("", account)) is .Err(.InvalidKey)
+        let empty: [u8; 0] = []
+        assert (try ui.desktop.CredentialHost.set(service, account, empty)) is .Err(.InvalidSecret)
+    }
+}

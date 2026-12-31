@@ -65,13 +65,14 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
     sh.on_change { info => .Window { w: info.w, h: info.h } }
 }
 
-priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js, Radeon, vault.ai.Transport } {
+priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, vault.plugins.Js, Radeon, vault.ai.Transport } {
     let r = ui.app.Runner.open<Win, vault.app.Msg>()
     r.font(vault.page.ITALIC, "SegoeUI-Italic")
     r.font(vault.page.BOLD_ITALIC, "SegoeUI-BoldItalic")
     // Wake now and then for the memory figure.
     r.set_idle_wait_ms(2000)
     let s = vault.app.State.new()
+    vault.work.load_ai(mut s)
     if vault.work.window_size_kept() is .Some((w, h)) { s.w = w; s.h = h }
     s.light = vault.work.light_kept()
     // Web links do not open on Linux yet, so the button would only fail there.
@@ -232,7 +233,11 @@ pub fn main() -> u8 {
                 let root = if folder.is_empty() { vault.work.last_vault() } else {
                     vault.work.tidy(std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => folder.clone() })
                 }
-                let status = provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, vault.ai.Transport } { window(root) }
+                let status = if std.os.windows() {
+                    provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, vault.ai.Transport, vault.keys.Native, vault.keys.Store.Windows } { window(root) }
+                } else {
+                    provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, vault.ai.Transport, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } { window(root) }
+                }
                 if status == 0 && std.os.windows() { provide { Portable } { let _ = Portable.update() } }
                 status
             }
