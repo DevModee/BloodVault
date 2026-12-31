@@ -1379,6 +1379,12 @@ priv fn Flow.base_table(mut f: Flow, q: vault.bases.Shown, mut fonts: Fonts) nee
     let widths = fit_columns(natural, f.right - f.left)
     let full: f32 = 0.0
     for w in widths { full += w }
+    // A table wider than the page would lose its last columns off the edge.
+    if full > f.right - f.left + 0.5 {
+        f.notice("Too narrow for a table", mut fonts)
+        f.base_list(q, mut fonts)
+        return
+    }
     let edge = f.right
     f.right = f.left + full
     let (h, segs) = set_cells(head, widths, aligns, mut fonts)

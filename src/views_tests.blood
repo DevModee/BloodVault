@@ -287,3 +287,20 @@ test "Escape closes the dialog on top before the AI settings behind it" {
         assert !s.chat.settings
     }
 }
+
+test "a table too wide for its pane shows every property under its note" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Dune.md", "---\npages: 412\nlast: here\n---\n")?
+        put(root, "Wide.base", "filters: file.basename == \"Dune\"\nviews:\n  - type: table\n    order: [file.name, file.ext, file.size, pages, a, last]\n    summaries:\n      pages: Sum\n")?
+        let s = start(root)?
+        send(mut s, .Open { path: "Wide.base", fresh: false, line: .None })
+        if !rows(s)[0].ends_with("|a|last") { std.r#test.fail_msg(std.text.join(rows(s), " / ")) }
+        send(mut s, .SetMode(.Split))
+        let narrow = rows(s)
+        assert narrow[0].starts_with("Too narrow") && narrow.contains("Dune")
+        assert narrow.contains("last:|here") && narrow.contains("pages: Sum 412")
+    }
+}

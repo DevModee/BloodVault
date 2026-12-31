@@ -89,6 +89,7 @@ A `.base` file opens in a tab of its own, and `![[Books.base]]` or `![[Books.bas
 
 - Table, list, cards and board views, with filters, formulas, sorting, groups, limits and the summaries in the footer.
 - Formulas have the operators of Obsidian and most of its functions for text, numbers, dates, lists, links and files.
+- A table that does not fit its pane shows each note as a block with every property.
 - Cards and boards are drawn as text, one property under the other, without covers or drag and drop.
 - Not supported: the map view, regular expressions, `html()`, `image()`, `icon()`, `random()` and `file.properties`. Only Markdown notes are listed, not attachments. A base that uses something BloodVault does not know shows what it is and no rows, so a wrong list never looks right.
 - To create, rename or delete a `.base` file, use another program. BloodVault edits the ones that exist.
