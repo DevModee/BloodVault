@@ -115,3 +115,45 @@ test "a base that changes on disk is read again, and its notes change its rows" 
         assert shown[shown.len() - 1].starts_with("This base cannot be shown")
     }
 }
+
+test "scripts of notes run once allowed, and their boxes tick the note they come from" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Dune.md", "---\ntags: book\npages: 412\n---\n- [ ] Lend it\n")?
+        put(root, "Home.md", "Top\n\n```dataviewjs\ndv.taskList(dv.pages('#book').file.tasks, false)\ndv.table(['N', 'P'], dv.pages('#book').map(p => [p.file.link, p.pages]))\n```\n\nEnd\n")?
+        let s = start(root)?
+        assert !s.extra.run
+        send(mut s, .Open { path: "Home.md", fresh: false, line: .None })
+        let off = rows(s)
+        assert off[1].contains("dv") && off[off.len() - 2].starts_with("DataviewJS is off")
+        send(mut s, .ToggleScripts)
+        assert rows(s) == ["Top", "Lend it", "N|P", "Dune|412", "End"]
+        // The box is ticked in the note that holds the task, and the script reads it again.
+        let link: Option<u32> = .None
+        for l in s.tabs[s.active].page.lines { if l.mark is .Task { x: _, done: _, link: at } { link = .Some(at) } }
+        if link is .Some(at) { send(mut s, .Link { at, fresh: false }) }
+        assert get(root, "Dune.md")?.ends_with("- [x] Lend it\n")
+        let done = false
+        for l in s.tabs[s.active].page.lines { if l.mark is .Task { x: _, done: d, link: _ } { done = d } }
+        assert done
+        follow(mut s, "Dune")
+        assert s.active_path() == "Dune.md"
+        send(mut s, .Back)
+        // Nothing runs while the note is being written.
+        send(mut s, .SetMode(.Split))
+        let at = s.tabs[s.active].buf.text.find("dv.table") ?? 0
+        s.tabs[s.active].buf.place(at, false)
+        send(mut s, .Edit(.Insert("dv.span('new');")))
+        let waiting = rows(s)
+        assert waiting[waiting.len() - 2] == "Runs when the note is saved"
+        send(mut s, .Save)
+        assert rows(s)[2] == "new"
+        // The switch is remembered for this folder, and only for it.
+        send(mut s, .Rescan)
+        assert s.extra.run
+        send(mut s, .ToggleScripts)
+        assert !s.extra.run
+    }
+}

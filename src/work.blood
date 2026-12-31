@@ -205,6 +205,7 @@ priv fn keep_enabled(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Env } {
     if file.is_empty() { return }
     let list = ""
     for p in s.plugins { if p.on { list.push("${p.id}\n") } }
+    if s.extra.run { list.push("${vault.scripts.SWITCH}\n") }
     try {
         if list.is_empty() {
             if std.sys.Fs.exists(file)? { std.sys.Fs.remove(file)? }
@@ -249,10 +250,39 @@ pub fn find_plugins(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Env, vau
         found.push(vault.plugins.Plugin { id: id.clone(), name: vault.plugins.name_of(manifest, id), on: allowed })
     }
     s.plugins = move found
+    s.extra.run = false
+    s.extra.scripts = Map.new()
+    for x in on { if x == vault.scripts.SWITCH { s.extra.run = true } }
     for i in 0..s.plugins.len() { if s.plugins[i].on { ask_commands(mut s, i) } }
 }
 
+/// Runs what the page in front asks for. Results outlive the page, so going back to a note
+/// does not run it again until something in the vault changes.
+priv fn run_scripts(mut s: vault.app.State) needs { vault.plugins.Js } {
+    if s.tabs.is_empty() || !s.extra.run { return }
+    let wanted: Vec<vault.scripts.Wanted> = []
+    for w in s.tabs[s.active].page.scripts {
+        if s.extra.scripts.lookup(w.key) is .Some(got) && (got.stuck || got.rev == s.ix_rev) { continue }
+        wanted.push(w.clone())
+    }
+    if wanted.is_empty() { return }
+    if s.extra.scripts.len() > SCRIPTS_KEPT { s.extra.scripts = Map.new() }
+    let got = vault.scripts.run(s.ix, wanted, s.ix_rev)
+    for i in 0..got.len() { s.extra.scripts.insert(wanted[i].key, got[i].clone()) }
+    s.pic_rev += 1
+}
+
+priv const SCRIPTS_KEPT: u64 = 200
+
 priv fn toggle_plugin(mut s: vault.app.State, id: str) needs { std.sys.Fs, std.sys.Env, vault.plugins.Js } {
+    if id == vault.scripts.SWITCH {
+        s.extra.run = !s.extra.run
+        s.extra.scripts = Map.new()
+        s.pic_rev += 1
+        s.say(if s.extra.run { "DataviewJS is on in this vault. Its scripts can read your notes, not change them" } else { "DataviewJS is off" })
+        keep_enabled(mut s)
+        return
+    }
     for i in 0..s.plugins.len() {
         if s.plugins[i].id != id { continue }
         s.plugins[i].on = !s.plugins[i].on
@@ -393,6 +423,7 @@ pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sy
 priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, vault.plugins.Js } {
     match job {
         .Toggle(id) => toggle_plugin(mut s, id)
+        .Scripts => run_scripts(mut s)
         .Theme => keep_theme(s.light)
         .Star(reply) => star(mut s, reply)
         .Plugin { id, command } => run_plugin(mut s, id, command)

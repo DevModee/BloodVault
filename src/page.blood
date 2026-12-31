@@ -120,6 +120,9 @@ pub struct Extra {
     pub now: f64 = 0.0
     /// The view picked in each base that has several.
     pub views: Map<u64, u64> = Map.new()
+    /// Whether this vault may run the scripts of its notes, and what they left by key.
+    pub run: bool = false
+    pub scripts: Map<u64, vault.scripts.Result> = Map.new()
 }
 
 pub struct Page {
@@ -133,6 +136,8 @@ pub struct Page {
     pub drawings: Vec<vault.flow.Drawing> = []
     /// Code before line wrapping, syntax highlighting and tab expansion.
     pub blocks: Vec<str> = []
+    /// Scripts of the note, for the app to run.
+    pub scripts: Vec<vault.scripts.Wanted> = []
     pub h: f32 = 0.0
 }
 
@@ -1066,7 +1071,7 @@ pub fn render(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool, sho
                                 continue
                             }
                             if ix.resolve(name, origin) is .Some(id) && id != origin {
-                                f.embed(ix, id, vault.refs.fragment(inner[k]), today, skipped, mut fonts)
+                                f.embed(ix, id, vault.refs.fragment(inner[k]), today, skipped, extra, mut fonts)
                                 continue
                             }
                         }
@@ -1103,8 +1108,7 @@ pub fn render(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool, sho
                     } else if std.text.eq_ignore_ascii_case(lang.trim(), "base") {
                         f.base(ix, source, "", skipped, origin, extra, mut fonts)
                     } else if std.text.eq_ignore_ascii_case(lang.trim(), "dataviewjs") {
-                        f.code(source, mut fonts)
-                        f.notice("DataviewJS is not run", mut fonts)
+                        f.script(ix, source, today, skipped, origin, extra, mut fonts)
                     } else if !(std.text.eq_ignore_ascii_case(lang.trim(), "mermaid") && f.chart(source, mut fonts)) {
                         f.code(source, mut fonts, lang.trim())
                     }
@@ -1410,7 +1414,7 @@ priv fn Flow.base_list(mut f: Flow, q: vault.bases.Shown, mut fonts: Fonts) need
 }
 
 /// Expand one level. Keep the host's source coordinates and rebase child links.
-priv fn Flow.embed(mut f: Flow, ix: vault.index.Index, id: u32, part: str, today: str, skipped: u64, mut fonts: Fonts) needs { Metrics } {
+priv fn Flow.embed(mut f: Flow, ix: vault.index.Index, id: u32, part: str, today: str, skipped: u64, extra: Extra, mut fonts: Fonts) needs { Metrics } {
     let note = ix.notes[id.to_u64()]
     let source = note.text.replace("\r\n", "\n")
     let span = vault.refs.locate(source, part) ?? { f.text([Piece { text: "Missing section: $part", look: Look { ink: .Missing } }], BODY_H, BODY_PT, mut fonts); return }
@@ -1421,20 +1425,53 @@ priv fn Flow.embed(mut f: Flow, ix: vault.index.Index, id: u32, part: str, today
     f.left += 18.0
     let link = add_target(mut f.page.targets, if part.is_empty() { .Result(note.path.clone()) } else { .Anchor { name: note.path.clone(), part: part.clone() } })
     f.text([Piece { text: note.name.clone(), look: Look { ink: .Link, link, face: SEMIBOLD } }], BODY_H, BODY_PT, mut fonts)
-    let child = render(text, f.right - f.left, mut fonts, { name => ix.resolve(name, id) is .Some(_) }, { _ => .None }, ix, today, skipped)
+    let child = render(text, f.right - f.left, mut fonts, { name => ix.resolve(name, id) is .Some(_) }, { _ => .None }, ix, today, skipped, vault.index.NONE, extra)
+    let boxes: Vec<(u64, Target)> = []
+    for task in vault.tasks.of(text) { boxes.push((task.at, .Tick { path: note.path.clone(), line: task.line + offset, text: task.text.clone(), done: !task.done })) }
+    f.absorb(ix, move child, boxes, note.path, id)
+    f.left = left
+    let _ = f.bars.pop() catch { NotFound {} => return }
+    f.gap = 14.0
+}
+
+/// A script of the note: what it wrote last, or its code and why there is nothing to show.
+priv fn Flow.script(mut f: Flow, ix: vault.index.Index, code: str, today: str, skipped: u64, origin: u32, extra: Extra, mut fonts: Fonts) needs { Metrics } {
+    if origin == vault.index.NONE || !extra.run {
+        f.code(code, mut fonts, "js")
+        f.notice(if extra.run { "Scripts do not run inside embedded notes" } else { "DataviewJS is off. To run it, press Ctrl+P and pick \"Allow the DataviewJS scripts of this vault\"" }, mut fonts)
+        return
+    }
+    let path = ix.notes[origin.to_u64()].path.clone()
+    let key = vault.scripts.key_of(path, code)
+    f.page.scripts.push(vault.scripts.Wanted { key, path: path.clone(), code: code.clone() })
+    let got = extra.scripts.get(key) ?? { f.code(code, mut fonts, "js"); f.notice("Runs when the note is saved", mut fonts); return }
+    if !got.said.error.is_empty() {
+        f.code(code, mut fonts, "js")
+        f.notice("This script stopped: ${got.said.error}", mut fonts)
+        return
+    }
+    if got.said.text.trim().is_empty() { f.notice("This script wrote nothing", mut fonts); return }
+    let text = got.said.text
+    let child = render(text, f.right - f.left, mut fonts, { name => ix.resolve(name, origin) is .Some(_) }, { _ => .None }, ix, today, skipped)
+    let boxes: Vec<(u64, Target)> = []
+    for task in vault.tasks.of(text) {
+        for b in got.said.tasks { if b.at == task.line.to_u64() { boxes.push((task.at, .Tick { path: b.path.clone(), line: b.line, text: b.text.clone(), done: !task.done })) } }
+    }
+    f.absorb(ix, move child, boxes, path, origin)
+}
+
+/// Puts a page laid out on its own inside this one. `boxes` says what its task boxes tick.
+priv fn Flow.absorb(mut f: Flow, ix: vault.index.Index, move child: Page, boxes: Vec<(u64, Target)>, path: str, id: u32) {
     let base = f.page.targets.len().to_u32()
     let charts = f.page.drawings.len()
     for drawing in move child.drawings { f.page.drawings.push(move drawing) }
     let blocks = f.page.blocks.len()
     for block in move child.blocks { f.page.blocks.push(move block) }
-    let tasks = vault.tasks.of(text)
     for target in move child.targets {
         match move target {
             .Task(at) => {
-                let mapped = Target.Result(note.path.clone())
-                for task in tasks {
-                    if task.at == at { mapped = .Tick { path: note.path.clone(), line: task.line + offset, text: task.text.clone(), done: !task.done }; break }
-                }
+                let mapped = Target.Result(path.clone())
+                for b in boxes { if b.0 == at { mapped = b.1.clone(); break } }
                 f.page.targets.push(move mapped)
             }
             .Anchor { name, part: fragment } => if ix.resolve(name, id) is .Some(other) {
@@ -1464,8 +1501,6 @@ priv fn Flow.embed(mut f: Flow, ix: vault.index.Index, id: u32, part: str, today
         }
         f.push(kind, line.h, move line.segs, false)
     }
-    f.left = left
+    f.left = indent
     f.right = edge
-    let _ = f.bars.pop() catch { NotFound {} => return }
-    f.gap = 14.0
 }

@@ -170,6 +170,7 @@ pub enum Msg {
     ReplaceOne
     ReplaceAll
     ToggleTheme
+    ToggleScripts
     Star { reply: StarReply }
     /// The mouse went over text, a link or something else.
     Pointer { shape: u8 }
@@ -220,6 +221,8 @@ pub enum Job {
     Insert { path: str }
     /// Turn a plugin of the vault on or off.
     Toggle { id: str }
+    /// Run the scripts of the page in front, which the vault has to allow.
+    Scripts
     /// Run a command of a plugin over the open note.
     Plugin { id: str, command: str }
     Copy { text: str }
@@ -954,6 +957,22 @@ priv fn State.shot(s: State, folder: str, name: str) -> Option<vault.page.Shot> 
 }
 
 /// Queues the pictures of the note on screen that have not been read yet.
+/// Whether a script of the page has to run: it never did, or the vault changed since. While the
+/// note is being written nothing runs, so a loop half typed cannot hold the window.
+priv fn State.wants_scripts(s: State, tab: u64) -> bool {
+    if !s.extra.run || s.tabs[tab].dirty { return false }
+    for w in s.tabs[tab].page.scripts {
+        let got = s.extra.scripts.get(w.key) ?? return true
+        if !got.stuck && got.rev != s.ix_rev { return true }
+    }
+    false
+}
+
+priv fn State.jobs_hold_scripts(s: State) -> bool {
+    for j in s.jobs { if j is .Scripts { return true } }
+    false
+}
+
 priv fn State.want_pictures(mut s: State, tab: u64) {
     let folder = vault.path.folder(s.tabs[tab].path)
     let names = s.tabs[tab].page.wanted.clone()
@@ -1637,6 +1656,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReplaceText(text) => if s.find is .Some(_) { s.set_swap(move text) }
         .ReplaceOne => s.replace_one()
         .ReplaceAll => s.replace_all()
+        .ToggleScripts => s.jobs.push(.Toggle(vault.scripts.SWITCH.clone()))
         .ToggleTheme => { s.light = !s.light; s.jobs.push(.Theme) }
         .Star(reply) => {
             s.star = false
@@ -1916,6 +1936,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
     }
     if !s.closed.is_empty() { out.push(("reopen", "Reopen the closed tab", "Ctrl+Shift+T")) }
     out.push(("theme", if s.light { "Use the dark theme" } else { "Use the light theme" }, ""))
+    out.push(("scripts", if s.extra.run { "Stop the DataviewJS scripts of this vault" } else { "Allow the DataviewJS scripts of this vault" }, ""))
     out.push(("side", "Show or hide the sidebar", "Ctrl+\\"))
     out.push(("info", "Show or hide the backlinks", ""))
     out.push(("reload", "Read the folder again", "F5"))
@@ -1946,6 +1967,7 @@ priv fn command_msg(id: str) -> Msg {
         "close" => .CloseActive
         "reopen" => .Reopen
         "theme" => .ToggleTheme
+        "scripts" => .ToggleScripts
         "side" => .ToggleSide
         "info" => .ToggleInfo
         "reload" => .Rescan
@@ -2481,6 +2503,7 @@ pub fn State.sync(mut s: State, mut fonts: vault.page.Fonts) -> bool needs { vau
             moved = true
             rebuilt = true
         }
+        if s.wants_scripts(i) && !s.jobs_hold_scripts() { s.jobs.push(.Scripts) }
     }
     if formatted && !s.drag {
         let (_x, w) = column(p.edit)
