@@ -51,7 +51,7 @@ priv fn directory(root: str, dir: str) -> Option<str> {
     if dir.is_empty() { .Some(root.clone()) } else { vault.path.resolve(root, dir) }
 }
 
-priv struct Tree { files: Vec<str> = [], folders: Vec<str> = [], skipped: Vec<str> = [], pictures: Vec<str> = [], canvases: Vec<str> = [] }
+priv struct Tree { files: Vec<str> = [], folders: Vec<str> = [], skipped: Vec<str> = [], pictures: Vec<str> = [], canvases: Vec<str> = [], bases: Vec<str> = [] }
 
 /// Lists folders depth first. Links and junctions are not followed, so the walk stays inside.
 priv fn list(root: str) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -75,6 +75,7 @@ priv fn list(root: str) -> Tree needs { std.sys.Fs } fails { std.sys.IoError } {
                 }
                 .File => if vault.path.is_markdown(e.name) { out.files.push(move rel) }
                     else if vault.path.is_canvas(e.name) { out.canvases.push(move rel) }
+                    else if vault.path.is_base(e.name) { out.bases.push(move rel) }
                     else if vault.path.is_picture(e.name) { out.pictures.push(move rel) }
                 _ => {}
             }
@@ -119,6 +120,12 @@ pub fn load(root: str) -> Loaded needs { std.sys.Fs, std.sys.Clock, std.tasks.Ta
     }
     let index = vault.index.build(move notes, move tree.folders)
     tree.canvases.sort_by { a, b => vault.path.natural(a, b) }
+    tree.bases.sort_by { a, b => vault.path.natural(a, b) }
+    for rel in tree.bases {
+        // One that cannot be read is left out, as a note is.
+        let d = open(root, rel) catch { std.sys.IoError { .. } => { tree.skipped.push(rel.clone()); continue } }
+        index.put_base(rel, d.text)
+    }
     let link_ns = t.elapsed_ns() - list_ns - read_ns
     Loaded { index: move index, skipped: move tree.skipped, pictures: move tree.pictures, canvases: move tree.canvases, list_ns, read_ns, link_ns }
 }

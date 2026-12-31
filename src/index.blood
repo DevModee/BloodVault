@@ -41,12 +41,17 @@ pub struct Back {
     pub line: u32
 }
 
+/// A `.base` file as it is on disk.
+@derive(Eq)
+pub struct Sheet { pub path: str, pub text: str }
+
 pub struct Index {
     /// Sorted by folded path.
     pub notes: Vec<Note> = []
     /// Every folder that is not ignored, sorted, without a trailing `/`.
     pub folders: Vec<str> = []
     pub tags: Vec<Tag> = []
+    pub bases: Vec<Sheet> = []
     /// Folded name to the first note with it. `next` chains the others.
     priv names: Map<str, u32> = []
     priv next: Vec<u32> = []
@@ -214,6 +219,30 @@ pub fn Index.find_path(ix: Index, path: str) -> Option<u32> {
         at = ix.next[at.to_u64()]
     }
     .None
+}
+
+/// The base `name` means, as seen from `folder`: that path, then the one next to the note, then
+/// the one with the shortest path.
+pub fn Index.find_base(ix: Index, name: str, folder: str = "") -> Option<u64> {
+    let key = link_key(name)
+    let best: Option<u64> = .None
+    for i in 0..ix.bases.len() {
+        let path = std.text.lower(ix.bases[i].path)
+        if path == key { return .Some(i) }
+        if !path.ends_with("/$key") { continue }
+        if best is .Some(b) {
+            let near = vault.path.folder(ix.bases[i].path) == folder
+            if !near && (vault.path.folder(ix.bases[b].path) == folder || ix.bases[b].path.len() <= path.len()) { continue }
+        }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Adds or replaces the base at `path`.
+pub fn Index.put_base(mut ix: Index, path: str, text: str) {
+    for i in 0..ix.bases.len() { if ix.bases[i].path == path { ix.bases[i].text = text.clone(); return } }
+    ix.bases.push(Sheet { path: path.clone(), text: text.clone() })
 }
 
 /// Every link to `id` from another note, in path and line order.

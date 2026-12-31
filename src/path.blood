@@ -126,10 +126,16 @@ pub fn find_picture(files: Vec<str>, folder: str, name: str) -> Option<str> {
     if best < files.len() { .Some(files[best].clone()) } else { .None }
 }
 
-/// The last component without `.md` or `.canvas`.
+/// A `.base` file, the views Obsidian keeps over the notes of a vault.
+pub fn is_base(name: str) -> bool {
+    let n = name.len()
+    n > 5 && name.byte(n - 5) == '.' && std.text.eq_ignore_ascii_case(name[n - 5..n], ".base")
+}
+
+/// The last component without `.md`, `.canvas` or `.base`.
 pub fn stem(rel: str) -> str {
     let base = file_name(rel)
-    if is_canvas(base) { base[0..base.len() - 7].clone() } else { without_extension(base) }
+    if is_canvas(base) { base[0..base.len() - 7].clone() } else if is_base(base) { base[0..base.len() - 5].clone() } else { without_extension(base) }
 }
 
 pub fn file_name(rel: str) -> str {

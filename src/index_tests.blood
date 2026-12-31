@@ -116,3 +116,19 @@ test "exact spelling wins when the filesystem holds both Unicode forms" {
     assert path_of(ix, ix.resolve("e\u{301}", home)) == "e\u{301}.md"
     assert path_of(ix, ix.resolve("./é", home)) == "é.md"
 }
+
+priv fn found(ix: vault.index.Index, name: str, folder: str) -> str {
+    if ix.find_base(name, folder) is .Some(i) { ix.bases[i].path.clone() } else { "" }
+}
+
+test "a base is found by its path, next to the note, then by the shortest path" {
+    let ix = vault.index.build([], [])
+    for path in ["Deep/Er/Books.base", "Work/Books.base", "Films.base"] { ix.put_base(path, "a") }
+    assert found(ix, "films.base", "") == "Films.base"
+    assert found(ix, "Deep/Er/Books.base", "Work") == "Deep/Er/Books.base"
+    assert found(ix, "Books.base", "Deep/Er") == "Deep/Er/Books.base"
+    assert found(ix, "Books.base", "Else") == "Work/Books.base"
+    assert found(ix, "ooks.base", "") == ""
+    ix.put_base("Films.base", "b")
+    assert ix.bases.len() == 3 && ix.bases[2].text == "b"
+}
