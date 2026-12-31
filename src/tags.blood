@@ -1,0 +1,70 @@
+/// Renames a tag, with the tags nested in it, in the text of a note.
+namespace vault.tags
+
+/// The name a tag would get from what was typed, or nothing when no tag can have it.
+pub fn name_from(typed: str) -> Option<str> {
+    let name: str = typed.trim()
+    if name.starts_with("#") { name = name[1..name.len()].clone() }
+    if name.is_empty() || name.starts_with("/") || name.contains("//") { return .None }
+    if vault.scan.tag_len("#$name", 0) == name.len() + 1 { .Some(name) } else { .None }
+}
+
+/// What `tag` becomes, when it is `from` or sits under it.
+pub fn moved(tag: str, from: str, to: str) -> Option<str> {
+    let (low, old) = (std.text.lower(tag), std.text.lower(from))
+    if low == old { return .Some(to.clone()) }
+    if !low.starts_with("$old/") { return .None }
+    // Case can change the length of a letter, so the part kept is counted in levels.
+    let levels = from.split("/").len()
+    let parts = tag.split("/")
+    .Some("$to/${std.text.join(parts[levels..parts.len()].to_vec(), "/")}")
+}
+
+/// The tags of the frontmatter, as spans without their `#`.
+priv fn in_front(text: str, stop: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let ours = false
+    while at < stop {
+        let end = std.bytes.find_byte(text, at, stop, '\n')
+        let row = text[at..end]
+        let i = at
+        let nested = row.starts_with(" ") || row.starts_with("\t") || row.starts_with("-")
+        if !nested && row.contains(":") {
+            let colon = std.bytes.find_byte(text, at, end, ':')
+            let key = std.text.ascii_lower_str(text[at..colon].trim())
+            ours = key == "tags" || key == "tag"
+            i = colon + 1
+        } else if !nested && !row.trim().is_empty() { ours = false }
+        while ours && i < end {
+            let b = text.byte(i)
+            if b == '#' && (i + 1 == end || text.byte(i + 1) == ' ') { break }
+            if !vault.scan.is_tag_byte(b) || (b == '-' && (i + 1 == end || text.byte(i + 1) == ' ')) { i += 1; continue }
+            let from = i
+            while i < end && vault.scan.is_tag_byte(text.byte(i)) { i += 1 }
+            out.push((from, i))
+        }
+        at = end + 1
+    }
+    out
+}
+
+/// `text` with the tag `from` written as `to`, and how many times it was there. Code is left
+/// as it is, since a `#` there is not a tag.
+pub fn rename(text: str, from: str, to: str) -> (str, u64) {
+    let spans = in_front(text, vault.scan.body_start(text))
+    for s in vault.scan.facts(text, true).spots { spans.push(s) }
+    let out = ""
+    let kept: u64 = 0
+    let count: u64 = 0
+    for (a, z) in spans {
+        if moved(text[a..z], from, to) is .Some(name) {
+            out.push(text[kept..a])
+            out.push(name)
+            kept = z
+            count += 1
+        }
+    }
+    out.push(text[kept..text.len()])
+    (out, count)
+}

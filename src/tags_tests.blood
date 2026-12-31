@@ -1,0 +1,23 @@
+namespace vault.tags.tests
+
+priv fn renamed(text: str, from: str = "work", to: str = "job/main") -> str {
+    let (out, n) = vault.tags.rename(text, from, to)
+    "$n $out"
+}
+
+test "a tag is renamed with the ones nested in it" {
+    assert renamed("#work #Work/deep #worker (#work) a#work #work/") == "4 #job/main #job/main/deep #worker (#job/main) a#work #job/main/"
+    assert renamed("`#work` [[#work]] [x](#work)\n```\n#work\n```\n#work\r\n") == "1 `#work` [[#work]] [x](#work)\n```\n#work\n```\n#job/main\r\n"
+    assert renamed("#niño/a #niñoa", "NIÑO", "kid") == "1 #kid/a #niñoa"
+}
+
+test "tags of the frontmatter are renamed in every way they are written" {
+    assert renamed("---\ntags: [work, \"work/a\", worker]\ntitle: work\n---\n#work") == "3 ---\ntags: [job/main, \"job/main/a\", worker]\ntitle: work\n---\n#job/main"
+    assert renamed("---\ntags:\n  - work # work\n- other\naliases:\n  - work\ntag: '#work'\n---\n") == "2 ---\ntags:\n  - job/main # work\n- other\naliases:\n  - work\ntag: '#job/main'\n---\n"
+    assert renamed("---\ntags: work, home\n---\n") == "1 ---\ntags: job/main, home\n---\n"
+}
+
+test "names that cannot be tags are refused" {
+    for bad in ["", "#", "two words", "2026", "/a", "a//b", "a.b", "a/"] { assert vault.tags.name_from(bad) is .None }
+    assert vault.tags.name_from(" #year/2026 ") == .Some("year/2026")
+}
