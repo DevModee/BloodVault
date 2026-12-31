@@ -53,6 +53,9 @@ pub fn Provider.remote(p: Provider) -> bool {
 @derive(std.Json)
 pub struct Message { pub role: str, pub content: str }
 
+/// One finished call the model asked for, as it is sent back in the conversation.
+pub struct Call { pub id: str = "", pub name: str = "", pub arguments: str = "" }
+
 @derive(std.Json)
 priv struct Completion {
     model: str
@@ -65,6 +68,47 @@ priv struct Completion {
 pub fn chat_body(model: str, move messages: Vec<Message>, stream: bool, max_tokens: u64) -> str {
     let limit = if max_tokens == 0 { MAX_TOKENS } else { max_tokens }
     std.json.encode(Completion { model: model.clone(), messages: move messages, stream, max_tokens: limit })
+}
+
+/// One conversation message with optional tool calls or a tool result.
+pub struct ChatMessage {
+    pub role: str
+    pub content: str
+    pub calls: Vec<Call> = []
+    pub tool_call_id: str = ""
+}
+
+pub fn encode_message(m: ChatMessage) -> str {
+    let out = "{\"role\":${std.json.encode(m.role)},\"content\":${std.json.encode(m.content)}"
+    if m.calls.len() > 0 {
+        out.push(",\"tool_calls\":[")
+        for i in 0..m.calls.len() {
+            if i > 0 { out.push(",") }
+            let c = m.calls[i]
+            out.push("{\"id\":${std.json.encode(c.id)},\"type\":\"function\",\"function\":{\"name\":${std.json.encode(c.name)},\"arguments\":${std.json.encode(c.arguments)}}}")
+        }
+        out.push("]")
+    }
+    if !m.tool_call_id.is_empty() {
+        out.push(",\"tool_call_id\":${std.json.encode(m.tool_call_id)}")
+    }
+    out.push("}")
+    out
+}
+
+/// Builds a full request with tool definitions (`[`...`]`, empty for none) and usage reporting.
+pub fn request_body(model: str, messages: Vec<ChatMessage>, tools: str, stream: bool, max_tokens: u64) -> str {
+    let limit = if max_tokens == 0 { MAX_TOKENS } else { max_tokens }
+    let out = "{\"model\":${std.json.encode(model)},\"messages\":["
+    for i in 0..messages.len() {
+        if i > 0 { out.push(",") }
+        out.push(encode_message(messages[i]))
+    }
+    out.push("],\"stream\":${stream},\"max_tokens\":$limit")
+    if !tools.is_empty() { out.push(",\"tools\":$tools,\"tool_choice\":\"auto\"") }
+    if stream { out.push(",\"stream_options\":{\"include_usage\":true}") }
+    out.push("}")
+    out
 }
 
 /// Reads the model names from a `GET /v1/models` reply.
