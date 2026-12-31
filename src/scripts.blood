@@ -137,7 +137,7 @@ pub fn run(ix: vault.index.Index, all: Vec<Wanted>, rev: u64) -> Vec<Result> nee
         let ask = std.json.encode(Ask { op: "script", path: w.path.clone(), code: w.code.clone() })
         if vault.plugins.Js.send(std.bytes.of_str(ask).view_of()) != 0 {
             let why = vault.plugins.complaint()
-            out.push(failed(if why.contains("interrupted") { "it ran for more than two seconds" } else { why }, rev, true))
+            out.push(failed(if why.contains("interrupted") { "it ran for more than two seconds" } else if why == "null" || why.contains("out of memory") { "it needs more than 64 MB of memory" } else { why }, rev, true))
             broken = "a script before it did not end"
             continue
         }

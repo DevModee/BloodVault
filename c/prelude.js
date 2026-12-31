@@ -409,6 +409,8 @@
     return s;
   };
 
+  const keyOf = (k) => fold(k).replace(/\s+/g, "-");
+
   const links = () => {
     if (back) return back;
     back = new Map();
@@ -418,12 +420,58 @@
     }
     return back;
   };
-  const taskOf = (f, t) => ({ task: true, checked: t.done, completed: t.done, fullyCompleted: t.done, status: t.done ? "x" : " ", text: t.text, visual: t.text, line: t.line, lineCount: 1, path: f.path, link: new Link(f.path), section: new Link(f.path), tags: t.text.match(/#[\p{L}\p{N}_\/-]+/gu) || [], children: [], ...fieldsOf(t.fields) });
+  // Work done the first time a property is read, since most scripts read few of them.
+  const lazy = (proto, parts) => {
+    for (const [key, make] of Object.entries(parts)) {
+      Object.defineProperty(proto, key, { enumerable: true, configurable: true, get() {
+        const v = make(this);
+        Object.defineProperty(this, key, { value: v, enumerable: true, writable: true, configurable: true });
+        return v;
+      } });
+    }
+  };
+  class Task {
+    constructor(f, t) {
+      this.task = true; this.checked = this.completed = this.fullyCompleted = t.done; this.status = t.done ? "x" : " ";
+      this.text = this.visual = t.text; this.line = t.line; this.lineCount = 1; this.path = f.path; this.children = [];
+      if (t.fields.length) Object.assign(this, fieldsOf(t.fields));
+    }
+  }
+  lazy(Task.prototype, {
+    link: (t) => new Link(t.path),
+    section: (t) => new Link(t.path),
+    tags: (t) => t.text.match(/#[\p{L}\p{N}_\/-]+/gu) || [],
+  });
+  const FACTS = Symbol("facts"), PAGE = Symbol("page");
+  class File { constructor(f, p) { this[FACTS] = f; this[PAGE] = p; this.path = f.path; this.ext = "md"; this.size = f.size; this.starred = false; this.frontmatter = f.front || {}; } }
+  lazy(File.prototype, {
+    name: (x) => stem(x.path),
+    folder: (x) => (x.path.includes("/") ? x.path.slice(0, x.path.lastIndexOf("/")) : ""),
+    link: (x) => new Link(x.path),
+    mtime: (x) => DateTime.fromISO(x[FACTS].mtime),
+    ctime: (x) => (x[FACTS].ctime ? DateTime.fromISO(x[FACTS].ctime) : x.mtime),
+    mday: (x) => x.mtime.startOf("day"),
+    cday: (x) => x.ctime.startOf("day"),
+    day: (x) => { const d = /(\d{4}-\d{2}-\d{2})/.exec(x.name), p = x[PAGE]; return d ? DateTime.fromISO(d[1]) : p.date instanceof DateTime ? p.date.startOf("day") : undefined; },
+    etags: (x) => array(x[FACTS].tags.map((t) => "#" + t)),
+    tags: (x) => {
+      const tags = new Set();
+      for (const t of x[FACTS].tags) { const parts = t.split("/"); for (let i = 1; i <= parts.length; i++) tags.add("#" + parts.slice(0, i).join("/")); }
+      return array([...tags]);
+    },
+    aliases: (x) => array(x[FACTS].aliases),
+    outlinks: (x) => array(x[FACTS].links.map((to) => new Link(to))),
+    inlinks: (x) => array([...(links().get(x.path) || [])].map((from) => new Link(from))),
+    tasks: (x) => array(x[FACTS].tasks.map((t) => new Task(x[FACTS], t))),
+    lists: (x) => x.tasks,
+  });
   const fieldsOf = (list) => {
     const o = {};
     for (const [key, raw] of list) {
       const v = value(raw, true);
-      for (const k of new Set([key, fold(key).replace(/\s+/g, "-")])) o[k] = o[k] === undefined ? v : [].concat(o[k], v);
+      const low = keyOf(key);
+      o[key] = o[key] === undefined ? v : [].concat(o[key], v);
+      if (low !== key) o[low] = o[low] === undefined ? v : [].concat(o[low], v);
     }
     return o;
   };
@@ -432,23 +480,12 @@
     const p = {};
     made.set(f.path, p);
     const front = f.front || {};
-    for (const k of Object.keys(front)) { const v = value(front[k]); p[k] = v; const low = fold(k).replace(/\s+/g, "-"); if (!(low in p)) p[low] = v; }
-    const inline = fieldsOf(f.fields);
-    for (const k of Object.keys(inline)) if (!(k in p)) p[k] = inline[k];
-    const mtime = DateTime.fromISO(f.mtime), ctime = f.ctime ? DateTime.fromISO(f.ctime) : mtime;
-    const etags = f.tags.map((t) => "#" + t), tags = new Set();
-    for (const t of f.tags) { const parts = t.split("/"); for (let i = 1; i <= parts.length; i++) tags.add("#" + parts.slice(0, i).join("/")); }
-    const day = /(\d{4}-\d{2}-\d{2})/.exec(stem(f.path));
-    p.file = {
-      path: f.path, name: stem(f.path), folder: f.path.includes("/") ? f.path.slice(0, f.path.lastIndexOf("/")) : "", ext: "md",
-      link: new Link(f.path), size: f.size, mtime, ctime, mday: mtime.startOf("day"), cday: ctime.startOf("day"),
-      day: day ? DateTime.fromISO(day[1]) : p.date instanceof DateTime ? p.date.startOf("day") : undefined,
-      tags: array([...tags]), etags: array(etags), aliases: array(f.aliases), starred: false, frontmatter: front,
-      get outlinks() { return array(f.links.map((x) => new Link(x))); },
-      get inlinks() { return array([...(links().get(f.path) || [])].map((x) => new Link(x))); },
-      get tasks() { return array(f.tasks.map((t) => taskOf(f, t))); },
-      get lists() { return this.tasks; },
-    };
+    for (const k of Object.keys(front)) { const v = value(front[k]); p[k] = v; const low = keyOf(k); if (low !== k && !(low in p)) p[low] = v; }
+    if (f.fields.length) {
+      const inline = fieldsOf(f.fields);
+      for (const k of Object.keys(inline)) if (!(k in p)) p[k] = inline[k];
+    }
+    p.file = new File(f, p);
     return p;
   };
 
