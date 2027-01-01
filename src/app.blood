@@ -39,7 +39,7 @@ pub enum Mode { Read, Write, Split }
 pub enum Side { Files, Tags }
 
 @derive(Copy, Eq, Show)
-pub enum Area { Tree, Edit, Read, Backs, Tasks, Chat, Settings }
+pub enum Area { Tree, Edit, Read, Backs, Tasks, Chat, Settings, Review }
 
 @derive(Eq, Show)
 pub enum Op {
@@ -110,6 +110,25 @@ pub enum Msg {
     AiPasteKey { provider: vault.ai.Provider }
     AiRemoveKey { provider: vault.ai.Provider }
     AiVaultRead { read: bool }
+    ReviewOpen
+    ReviewClose
+    ReviewDecide { item: u64, block: u64, accept: bool }
+    ReviewAccept { item: u64 }
+    ReviewAcceptAll
+    ReviewReject { item: u64 }
+    ReviewRejectAll
+    ReviewUndo
+    ReviewRetry
+    InlineOpen
+    InlineRun { action: vault.assist.Action }
+    AssistField { text: str }
+    AssistClose
+    QueryOpen
+    QueryRun
+    QueryInsert
+    LinksOpen
+    LinksPick { at: u64 }
+    LinksAdd
     AiExcludedDraft { text: str }
     AiExcludeAdd
     AiExcludeRemove { path: str }
@@ -273,6 +292,9 @@ pub enum Job {
     /// Read the clipboard into the key store.
     AiPasteKey { provider: vault.ai.Provider }
     AiRemoveKey { provider: vault.ai.Provider }
+    /// Write the accepted changes, all of them or one note's.
+    ApplyChanges { item: Option<u64> }
+    UndoChanges
     Quit
 }
 
@@ -410,6 +432,10 @@ pub struct State {
     pub ai: vault.settings.Settings = vault.settings.Settings {}
     pub ai_vault: vault.settings.VaultAi = vault.settings.VaultAi {}
     pub keys: vault.keys.Status = vault.keys.Status.empty()
+    /// The card of a one-off AI helper.
+    pub assist: vault.assist.Assist = vault.assist.Assist.new()
+    /// Changes the AI proposed and the last batch written.
+    pub review: vault.changes.Review = vault.changes.Review.new()
     pub opened: std.Set<str> = std.Set.new()
     pub filter: Option<str> = .None
     pub tree: Vec<Node> = []
@@ -542,6 +568,7 @@ priv fn State.toggle_graph(mut s: State) {
     if s.root.is_empty() || !(s.dialog is .None) { return }
     s.palette = .None
     s.tasks = .None
+    s.review.shown = false
     let g = vault.graph.Graph.build(s.ix, s.ix_rev)
     s.graph = .Some(move g)
     let (w, h) = s.graph_size()
@@ -554,6 +581,7 @@ priv fn State.toggle_tasks(mut s: State) {
     s.autosave()
     s.palette = .None
     s.graph = .None
+    s.review.shown = false
     s.tasks = .Some(vault.tasks.Board {})
 }
 
@@ -850,6 +878,7 @@ pub fn State.open(mut s: State, path: str, fresh: bool, line: Option<u32>, visit
     s.palette = .None
     s.graph = .None
     s.tasks = .None
+    s.review.shown = false
     s.reveal_in_tree(path)
     if s.tab_of(path) is .Some(i) {
         s.active = i
@@ -935,6 +964,7 @@ pub fn State.session(s: State) -> str {
 pub fn State.front(mut s: State, at: u64) {
     if at >= s.tabs.len() { return }
     s.active = at
+    s.review.shown = false
     let path = s.tabs[at].path.clone()
     s.reveal_in_tree(path)
     s.visit(path)
@@ -965,6 +995,8 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     s.say(if s.skipped > 0 { "${s.skipped} files could not be read" } else { "" }, true)
     if same { return }
     s.chat.reset()
+    s.review = vault.changes.Review.new()
+    s.assist = vault.assist.Assist.new()
     s.root = root.clone()
     s.tabs.clear()
     s.places.clear()
@@ -1173,10 +1205,287 @@ pub fn State.chat_head(s: State) -> f32 {
 }
 
 /// Height of the conversation, between the header and the attachment and compose rows.
-pub fn State.chat_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 124.0 - s.chat_head()) }
+pub fn State.chat_h(s: State) -> f32 {
+    let banner: f32 = if s.pending_banner() { 34.0 } else { 0.0 }
+    std.num.max(80.0, s.h - s.foot_h() - 124.0 - banner - s.chat_head())
+}
+
+/// The panel offers the review while changes wait and it is not on screen.
+pub fn State.pending_banner(s: State) -> bool { s.chat.mode != .Chat && !s.chat.settings && !s.review.shown && s.review.pending() > 0 }
+
+/// Height of the diff, under the tabs and the review buttons.
+pub fn State.review_h(s: State) -> f32 { std.num.max(s.h - TABS_H - BAR_H - s.foot_h(), 60.0) }
+
+/// How many characters of a diff line fit in the review pane.
+pub fn State.review_cols(s: State) -> u64 { (std.num.max(s.panes().body - 80.0, 160.0) / s.cell).to_u64() }
 
 /// The settings screen takes the place of the conversation, attachment and compose rows.
 pub fn State.settings_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 84.0) }
+
+priv fn State.close_assist(mut s: State) {
+    if s.assist.busy { s.chat.cancel_once() }
+    s.assist = vault.assist.Assist.new()
+}
+
+/// Opens the card for editing the selection, or says why it cannot.
+priv fn State.open_inline(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.dialog is .None) || s.tabs.is_empty() || s.tabs[s.active].canvas is .Some(_) { return }
+    if vault.path.is_base(s.active_path()) { s.say("This works in notes, not in bases", true); return }
+    let i = s.active
+    if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
+    if s.tabs[i].mode == .Read || !s.tabs[i].buf.has_selection() { s.say("Edit the note and select the text first", true); return }
+    let (at, end) = s.tabs[i].buf.selection()
+    if end - at > vault.assist.MAX_SELECTION_BYTES { s.say("Select less than 32 KiB", true); return }
+    let path = s.tabs[i].path.clone()
+    if vault.settings.excluded(path, s.tabs[i].buf.text, s.ai_vault.excluded) { s.say("This note is excluded from AI.", true); return }
+    if s.agent_waiting() || !s.ready_for_ai() { return }
+    s.palette = .None
+    s.review.shown = false
+    s.assist = vault.assist.Assist { card: .Some(.Inline), path, at, old: s.tabs[i].buf.selected() }
+    cmds.focus(assist_id())
+}
+
+/// Opens the card that writes a Dataview query at the cursor.
+priv fn State.open_query(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.dialog is .None) || s.tabs.is_empty() || s.tabs[s.active].canvas is .Some(_) { return }
+    if vault.path.is_base(s.active_path()) { s.say("This works in notes, not in bases", true); return }
+    let i = s.active
+    if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
+    if s.tabs[i].mode == .Read { s.say("Edit the note and put the cursor where the query goes", true); return }
+    if !s.ready_for_ai() { return }
+    s.palette = .None
+    s.review.shown = false
+    s.assist = vault.assist.Assist { card: .Some(.Query), path: s.tabs[i].path.clone() }
+    cmds.focus(assist_id())
+}
+
+priv fn State.run_query(mut s: State) {
+    if !(s.assist.card == .Some(.Query)) || s.assist.busy { return }
+    let request = s.assist.field.trim().clone()
+    if request.is_empty() { s.assist.error = "Write what the query should show."; return }
+    if request.len() > vault.assist.MAX_INSTRUCTION_BYTES { s.assist.error = "Keep the request under 1 KiB."; return }
+    // These names come from every note, so they need the same permission as reading them.
+    let (keys, tags) = if s.ai_vault.read { vault.assist.vocabulary(s.ix, s.ai_vault.excluded) } else { ("not shared", "not shared") }
+    s.assist.asked = vault.assist.query_prompt(request, s.date_key, keys, tags)
+    s.assist.query = ""
+    s.assist.sample = []
+    s.assist.retried = false
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.QUERY_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: s.assist.asked.clone() },
+    ], 4096)
+}
+
+/// Runs the reply on this computer. A query the engine refuses goes back once with the reason.
+priv fn State.query_reply(mut s: State, reply: str) {
+    let query = vault.assist.clean_query(reply)
+    let result = vault.dql.run(s.ix, query, s.date_key, s.skipped)
+    if result.error.is_empty() {
+        s.assist.query = query
+        s.assist.count = result.rows.len()
+        s.assist.sample = vault.assist.sample_rows(s.ix, result)
+        return
+    }
+    if s.assist.retried { s.assist.error = "The model could not write a query that works here. ${result.error}"; return }
+    s.assist.retried = true
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.QUERY_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: s.assist.asked.clone() },
+        vault.ai.ChatMessage { role: "assistant", content: query.clone() },
+        vault.ai.ChatMessage { role: "user", content: "That query failed: ${result.error}. Reply with only the corrected query." },
+    ], 4096)
+}
+
+priv fn State.insert_query(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.assist.card == .Some(.Query)) || s.assist.query.is_empty() { return }
+    let query = s.assist.query.clone()
+    let i = match s.tab_of(s.assist.path) { .Some(i) => i, .None => { s.assist.error = "The note was closed. Nothing was inserted."; return } }
+    s.assist = vault.assist.Assist.new()
+    s.front(i)
+    let (at, _) = s.tabs[i].buf.selection()
+    let block = vault.assist.query_block(s.tabs[i].buf.text[0..at], query)
+    s.tabs[i].buf.place(s.tabs[i].buf.selection().1, false)
+    s.edit(.Insert(block))
+    s.focus_editor(mut cmds)
+}
+
+/// Looks for related notes on this computer and asks the model which deserve a link.
+priv fn State.open_links(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.dialog is .None) || s.tabs.is_empty() || s.tabs[s.active].canvas is .Some(_) { return }
+    if vault.path.is_base(s.active_path()) { s.say("This works in notes, not in bases", true); return }
+    let i = s.active
+    if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
+    if s.tabs[i].mode == .Read { s.say("Edit the note and put the cursor where the links go", true); return }
+    let path = s.tabs[i].path.clone()
+    let text = s.tabs[i].buf.text.clone()
+    if !s.ai_vault.read {
+        s.say("Link suggestions need vault access. Turn it on in AI settings", true)
+        s.chat.open = true
+        if !s.chat.settings { s.chat.toggle_settings() }
+        return
+    }
+    if vault.settings.excluded(path, text, s.ai_vault.excluded) { s.say("This note is excluded from AI.", true); return }
+    let id = s.ix.find_path(path) ?? return
+    if s.agent_waiting() || !s.ready_for_ai() { return }
+    let candidates = vault.assist.link_candidates(s.ix, id, text, s.ai_vault.excluded)
+    if candidates.is_empty() { s.say("No related notes found", false); return }
+    s.palette = .None
+    s.review.shown = false
+    let user = vault.assist.links_prompt(s.ix, id, text, candidates)
+    s.assist = vault.assist.Assist { card: .Some(.Links), path, candidates: move candidates }
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.LINKS_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: user },
+    ], 4096)
+    cmds.focus(ui.key("root"))
+}
+
+priv fn State.links_reply(mut s: State, reply: str) {
+    let id = s.ix.find_path(s.assist.path) ?? { s.assist.error = "The note is no longer in the vault."; return }
+    let links = vault.assist.parse_links(reply, s.ix, id, s.assist.candidates) ?? { s.assist.error = "The model did not reply with a list of links. Try another model."; return }
+    s.assist.links = links
+    s.assist.answered = true
+}
+
+/// Proposes the ticked links at the cursor, as a change to review.
+priv fn State.add_links(mut s: State) {
+    if !(s.assist.card == .Some(.Links)) { return }
+    let targets: Vec<str> = []
+    for l in s.assist.links { if l.on { targets.push(l.target.clone()) } }
+    if targets.is_empty() { s.assist.error = "Tick at least one note."; return }
+    let path = s.assist.path.clone()
+    let i = match s.tab_of(path) { .Some(i) => i, .None => { s.assist.error = "The note was closed. Nothing was added."; return } }
+    s.assist = vault.assist.Assist.new()
+    s.front(i)
+    let now = s.tabs[i].buf.text.clone()
+    let (at, _) = s.tabs[i].buf.selection()
+    let item = vault.changes.Item.edit(path, now, vault.assist.with_links(now, at, targets))
+    s.review.propose([move item], .Link, "")
+}
+
+/// A new edit would replace the proposals of an agent run, so those are decided first.
+priv fn State.agent_waiting(mut s: State) -> bool {
+    if s.review.pending() == 0 || s.review.origin.from_card() { return false }
+    s.say("Review or reject the pending changes first", true)
+    s.review.shown = true
+    true
+}
+
+/// True when a request can be made. Otherwise says why and shows the settings.
+priv fn State.ready_for_ai(mut s: State) -> bool {
+    if s.ai.provider is .None {
+        s.say("Choose a provider in AI settings", true)
+        s.chat.open = true
+        if !s.chat.settings { s.chat.toggle_settings() }
+        return false
+    }
+    let provider = s.ai.provider ?? return false
+    if s.ai.model(provider).trim().is_empty() {
+        s.say("Choose a model in AI settings", true)
+        s.chat.open = true
+        if !s.chat.settings { s.chat.toggle_settings() }
+        return false
+    }
+    if s.chat.busy() { s.say("Wait for the current AI request to finish", true); return false }
+    true
+}
+
+/// Sends a one-off request to the chosen provider.
+priv fn State.send_once(mut s: State, move messages: Vec<vault.ai.ChatMessage>, limit: u64) {
+    let provider = s.ai.provider ?? return
+    let body = vault.ai.request_body(s.ai.model(provider), messages, "", true, limit, provider.limit_field())
+    if body.len() > vault.agent.MAX_BODY_BYTES { s.assist.error = "That is too much text for one request."; return }
+    if !s.chat.ask_once(provider, body) { s.assist.error = "Wait for the current AI request to finish."; return }
+    s.assist.error = ""
+    s.assist.busy = true
+}
+
+priv fn State.run_inline(mut s: State, action: vault.assist.Action) {
+    if !(s.assist.card == .Some(.Inline)) || s.assist.busy { return }
+    let what = vault.assist.instruction(action, s.assist.field) ?? { s.assist.error = "Write what to change first."; return }
+    if what.len() > vault.assist.MAX_INSTRUCTION_BYTES { s.assist.error = "Keep the instruction under 1 KiB."; return }
+    let prompt = vault.assist.inline_prompt(what, s.assist.old)
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.INLINE_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: prompt },
+    ], vault.assist.output_limit(s.assist.old.len()))
+}
+
+/// Sends an Ask question or an agent request.
+priv fn State.send_question(mut s: State) {
+    let provider = s.ai.provider
+    let model = if provider is .Some(p) { s.ai.model(p) } else { "" }
+    let open: Vec<vault.workspace.Unsaved> = []
+    if s.chat.mode == .Agent {
+        // A new run starts from the notes as they are, which would drop what is still waiting.
+        if s.review.pending() > 0 { s.chat.ask.error = "Review or reject the pending changes first."; return }
+        for tab in s.tabs {
+            if tab.dirty && tab.canvas is .None { open.push(vault.workspace.Unsaved { path: tab.path.clone(), text: tab.buf.text.clone() }) }
+        }
+    }
+    s.chat.submit_ai(provider, model, s.ix, s.ai_vault, move open)
+}
+
+/// Hands what a finished agent run proposed to the review.
+priv fn State.take_proposals(mut s: State) -> bool {
+    let items = s.chat.ask.take_proposals()
+    if items.is_empty() { return false }
+    s.palette = .None
+    s.review.propose(move items, .Agent, s.chat.ask.asked.clone())
+    true
+}
+
+/// Takes finished AI work: the reply of a one-off request or the changes of an agent run.
+pub fn State.take_assist(mut s: State) -> bool {
+    let moved = s.take_proposals()
+    let reply = match s.chat.take_reply() { .Some(r) => r, .None => return moved }
+    if !s.assist.busy { return moved }
+    s.assist.busy = false
+    if reply.code == 0 { s.assist.error = reply.text.clone(); return true }
+    if reply.code != 200 { s.assist.error = vault.ai.error_text(reply.code, reply.provider); return true }
+    if reply.finish == "length" { s.assist.error = "The reply was cut off. Select less text."; return true }
+    if reply.text.trim().is_empty() { s.assist.error = "No text in the reply."; return true }
+    match s.assist.card {
+        .Some(.Inline) => s.inline_reply(reply.text.clone())
+        .Some(.Query) => s.query_reply(reply.text.clone())
+        .Some(.Links) => s.links_reply(reply.text.clone())
+        .None => {}
+    }
+    true
+}
+
+/// Turns the reply into a change for review, if the selection is still there.
+priv fn State.inline_reply(mut s: State, text: str) {
+    let path = s.assist.path.clone()
+    let at = s.assist.at
+    let old = s.assist.old.clone()
+    let i = match s.tab_of(path) { .Some(i) => i, .None => { s.assist.error = "The note was closed. Nothing was applied."; return } }
+    let now = s.tabs[i].buf.text.clone()
+    let end = at + old.len()
+    if end > now.len() || !now.is_char_boundary(at) || !now.is_char_boundary(end) || now[at..end] != old {
+        s.assist.error = "The text changed while waiting. Nothing was applied."
+        return
+    }
+    let new = vault.assist.clean_inline(old, text)
+    if new == old { s.assist.error = "Nothing to change."; return }
+    let item = vault.changes.Item.inline(path, now, at, old, new)
+    let missing = vault.changes.lost(old, new)
+    if !missing.is_empty() { item.warning = "Missing from the new text: ${std.text.join(missing, "  ")}" }
+    s.assist = vault.assist.Assist.new()
+    s.front(i)
+    s.review.propose([move item], .Inline, "")
+}
+
+/// Puts the request behind the review back where it was written.
+priv fn State.ask_again(mut s: State) {
+    s.review.shown = false
+    if s.chat.busy() { return }
+    if s.review.origin == .Agent {
+        s.chat.open = true
+        s.chat.set_mode(.Agent)
+        s.chat.set_draft(s.review.prompt.clone())
+    }
+}
 
 /// Keys of the fields the app focuses, as `vault.view` nests them.
 priv fn chat_id() -> ui.Id { ui.key("root").child("frame").child("main").child("chat").child("compose").child("message") }
@@ -1184,6 +1493,7 @@ priv fn center_id() -> ui.Id { ui.key("root").child("frame").child("main").child
 priv fn editor_id() -> ui.Id { center_id().child("panes").child("editor") }
 priv fn find_id() -> ui.Id { center_id().child("find").child("text") }
 priv fn query_id() -> ui.Id { ui.key("root").child("palette").child("card").child("query") }
+priv fn assist_id() -> ui.Id { ui.key("root").child("assist").child("card").child("field") }
 priv fn name_id() -> ui.Id { ui.key("root").child("dialog").child("card").child("name") }
 
 /// Follows link `at` of the note on screen.
@@ -1518,6 +1828,7 @@ priv fn State.scroll(mut s: State, area: Area, by: f32) {
             s.chat.settings_y = clamp(s.chat.settings_y + by, rows.to_f32() * vault.chat.SETTING_H - s.settings_h())
         }
         .Backs => s.backs_y = clamp(s.backs_y + by, s.back_rows().to_f32() * BACK_H + 12.0 - s.backs_view_h())
+        .Review => s.review.y = clamp(s.review.y + by, s.review.height() - s.review_h())
         .Tasks => {
             let view = s.tasks_view_h()
             let open = std.mem.replace(mut s.tasks, .None)
@@ -1565,13 +1876,25 @@ priv fn State.follow_editor(mut s: State) {
     s.tabs[i].read_y = clamp(y, s.tabs[i].read_h() - p.h)
 }
 
+/// Something is open over the panes, and Escape is for it first.
+priv fn State.covered(s: State) -> bool {
+    !(s.dialog is .None) || s.palette is .Some(_) || s.month is .Some(_) || s.zoomed is .Some(_) || s.assist.card is .Some(_)
+}
+
 priv fn State.leave_overlay(mut s: State) -> bool {
+    if s.assist.card is .Some(_) { s.close_assist(); return true }
     if s.month is .Some(_) { s.month = .None; return true }
     if s.zoomed is .Some(_) { s.zoomed = .None; return true }
     if s.suggest is .Some(_) { s.suggest = .None; return true }
     if !(s.dialog is .None) { s.dialog = .None; return true }
     if s.palette is .Some(_) { s.palette = .None; return true }
     if s.find is .Some(_) { s.find = .None; return true }
+    if s.review.shown {
+        // An inline change is one question, so leaving it answers no.
+        if s.review.origin.from_card() { s.review.reject_all() }
+        s.review.shown = false
+        return true
+    }
     if s.graph is .Some(_) { s.graph = .None; return true }
     if s.tasks is .Some(_) { s.tasks = .None; return true }
     if !s.tabs.is_empty() && !s.picked_text().is_empty() {
@@ -1695,7 +2018,12 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChatAttach(selection) => if !s.tabs.is_empty() && !s.chat.busy() {
             let i = s.active
             let path = s.active_path()
-            if selection {
+            // The note itself decides, so a selection of an excluded note stays out too.
+            if vault.settings.excluded(path, s.tabs[i].buf.text, s.ai_vault.excluded) {
+                s.chat.attach("", "")
+                if s.chat.mode == .Chat { s.chat.active.error = "This note is excluded from AI." }
+                else { s.chat.ask.error = "This note is excluded from AI." }
+            } else if selection {
                 let text = if s.tabs[i].mode != .Read && s.tabs[i].buf.has_selection() { s.tabs[i].buf.selected() } else { s.picked_text() }
                 s.chat.attach("Selection from $path", text)
                 if text.is_empty() {
@@ -1706,11 +2034,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(chat_id())
         }
         .ChatDetach => { s.chat.attach("", ""); cmds.focus(chat_id()) }
-        .ChatSend => if s.chat.mode == .Ask {
-            let provider = s.ai.provider
-            let model = if provider is .Some(p) { s.ai.model(p) } else { "" }
-            s.chat.submit_ai(provider, model, s.ix, s.ai_vault)
-        } else { s.chat.submit() }
+        .ChatSend => if s.chat.mode == .Chat { s.chat.submit() } else { s.send_question() }
         .ChatStop => { s.chat.stop(); cmds.focus(chat_id()) }
         .ChatNew => { s.chat.clear(); cmds.focus(chat_id()) }
         .ChatCopy(at) => if at < s.chat.active.history.len() && at % 2 == 1 {
@@ -1744,6 +2068,30 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.chat.notice = ""
             s.jobs.push(.AiRemoveKey { provider })
         }
+        .ReviewOpen => if s.dialog is .None && !s.review.items.is_empty() {
+            s.palette = .None
+            s.graph = .None
+            s.tasks = .None
+            s.review.shown = true
+        }
+        .ReviewClose => { s.review.shown = false; s.focus_editor(mut cmds) }
+        .ReviewDecide { item, block, accept } => s.review.decide(item, block, accept)
+        .ReviewAccept(item) => if !s.chat.busy() { s.jobs.push(.ApplyChanges { item: .Some(item) }) }
+        .ReviewAcceptAll => if !s.chat.busy() && s.review.pending() > 0 { s.jobs.push(.ApplyChanges { item: .None }) }
+        .ReviewReject(item) => s.review.reject(item)
+        .ReviewRejectAll => s.review.reject_all()
+        .ReviewUndo => if !s.chat.busy() { s.jobs.push(.UndoChanges) }
+        .ReviewRetry => s.ask_again()
+        .InlineOpen => s.open_inline(mut cmds)
+        .InlineRun(action) => s.run_inline(action)
+        .AssistField(text) => if !s.assist.busy { s.assist.field = text.clone(); s.assist.error = "" }
+        .AssistClose => { s.close_assist(); s.focus_editor(mut cmds) }
+        .QueryOpen => s.open_query(mut cmds)
+        .QueryRun => s.run_query()
+        .QueryInsert => s.insert_query(mut cmds)
+        .LinksOpen => s.open_links(mut cmds)
+        .LinksPick(at) => if at < s.assist.links.len() { s.assist.links[at].on = !s.assist.links[at].on; s.assist.error = "" }
+        .LinksAdd => s.add_links()
         .AiVaultRead(read) => if s.ai_vault.read != read {
             s.ai_vault.read = read
             s.jobs.push(.AiVault)
@@ -1863,7 +2211,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         } else if s.results.hits.is_empty() {
             if s.new_name() is .Some(rel) { s.palette = .None; s.jobs.push(.Create { path: rel, text: "", cursor: .None }) }
         } else { s.pick(s.sel, fresh) }
-        .Escape => if s.chat.open && s.chat.settings && s.dialog is .None && s.palette is .None {
+        .Escape => if s.chat.open && s.chat.settings && !s.covered() {
             s.chat.toggle_settings()
             cmds.focus(chat_id())
         } else if s.leave_overlay() { s.focus_editor(mut cmds) }
@@ -2032,6 +2380,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
         .Chat => if s.chat.mode == .Chat { (s.chat.active.height(), s.chat_h()) } else { (s.chat.ask.height(), s.chat_h()) }
         .Settings => (vault.chat.setting_rows(s.chat, s.ai, s.ai_vault).len().to_f32() * vault.chat.SETTING_H, s.settings_h())
         .Backs => (s.back_rows().to_f32() * BACK_H, s.backs_view_h())
+        .Review => (s.review.height(), s.review_h())
         .Tasks => (if s.tasks is .Some(b) { b.rows.len().to_f32() * TASK_H } else { return }, s.tasks_view_h())
         .Edit => if s.tabs.is_empty() { return } else { (s.tabs[s.active].edit_h(), s.panes().h) }
         .Read => if s.tabs.is_empty() { return } else { (s.tabs[s.active].read_h(), s.panes().h) }
@@ -2040,6 +2389,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
         .Tree => s.tree_y
         .Chat => if s.chat.mode == .Chat { s.chat.active.y } else { s.chat.ask.y }
         .Settings => s.chat.settings_y
+        .Review => s.review.y
         .Backs => s.backs_y
         .Tasks => if s.tasks is .Some(b) { b.y } else { return }
         .Edit => s.tabs[s.active].edit_y
@@ -2097,6 +2447,9 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("template", "Insert a template", "Ctrl+Shift+I"))
         out.push(("lift", "Move the selection to a new note", ""))
         out.push(("find", "Find in this note", "Ctrl+F"))
+        out.push(("inline", "AI: edit the selection", "Ctrl+Shift+E"))
+        out.push(("query", "AI: write a Dataview query", ""))
+        out.push(("links", "AI: suggest links", ""))
         out.push(("replace", "Find and replace", "Ctrl+H"))
         out.push(("rename", "Rename or move this note", "F2"))
         out.push(("delete", "Delete this note", ""))
@@ -2105,6 +2458,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
     }
     if !s.ix.tags.is_empty() { out.push(("retag", "Rename a tag across the vault", "")) }
     if !s.closed.is_empty() { out.push(("reopen", "Reopen the closed tab", "Ctrl+Shift+T")) }
+    if !s.review.items.is_empty() { out.push(("review", "Review the proposed changes", "")) }
     out.push(("theme", if s.light { "Use the dark theme" } else { "Use the light theme" }, ""))
     out.push(("scripts", if s.extra.run { "Stop the DataviewJS scripts of this vault" } else { "Allow the DataviewJS scripts of this vault" }, ""))
     out.push(("side", "Show or hide the sidebar", "Ctrl+\\"))
@@ -2127,6 +2481,10 @@ priv fn command_msg(id: str) -> Msg {
         "chat" => .ToggleChat
         "ai-settings" => .SettingsAi
         "settings" => .Settings
+        "review" => .ReviewOpen
+        "inline" => .InlineOpen
+        "query" => .QueryOpen
+        "links" => .LinksOpen
         "mode" => .ToggleMode
         "split" => .SetMode(.Split)
         "task" => .ToggleTask
@@ -2684,6 +3042,11 @@ pub fn State.sync(mut s: State, mut fonts: vault.page.Fonts) -> bool needs { vau
         if s.chat.mode == .Chat {
             if s.chat.active.layout(width, h) { changed = true }
         } else if s.chat.ask.layout(width, h) { changed = true }
+    }
+    if s.review.shown {
+        let cols = s.review_cols()
+        if s.review.layout(cols) { changed = true }
+        s.review.y = clamp(s.review.y, s.review.height() - s.review_h())
     }
     if s.sync_graph() { changed = true }
     if s.sync_tasks() { changed = true }

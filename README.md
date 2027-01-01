@@ -33,6 +33,7 @@ BloodVault reads every note in a folder into memory when it opens. Search, backl
 - Code blocks are colored for Rust, JavaScript, TypeScript, Python, shell, JSON, C, SQL, YAML, TOML, Swift, Kotlin, diff and Blood.
 - Find and replace in the open note, one match or all of them.
 - Runs the [Obsidian plugins](#obsidian-plugins) whose commands edit the open note.
+- An optional [AI assistant](#ai-assistant) with your own key or a local model. It is off until you choose a provider, and it shows every change before writing it.
 - `Ctrl+P` lists every command of the app with its key.
 - Dark and light theme. **Settings** (`Ctrl+,` or the gear in the sidebar) has the theme, the folder, the AI, the scripts and the plugins.
 - Tabs, back and forward history, a closed tab can be reopened, and a tag list that filters the sidebar.
@@ -195,9 +196,57 @@ This covers one kind of plugin: the ones whose commands edit the text of the not
 
 So far the one tried with its real released code is [Sort and Permute lines](https://github.com/Vinzent03/obsidian-sort-and-permute-lines) 0.9.0.
 
+## AI assistant
+
+The assistant is off until you choose a provider in **Settings** inside the chat panel (`Ctrl+Shift+J`). It works with your own key from [bf16.ai](https://bf16.ai) or OpenAI, or with [Ollama](https://ollama.com) on your computer, which needs no key. With bf16.ai or OpenAI, what you send leaves your computer and goes to that service, and usage may be billed. With Ollama it stays on your computer.
+
+![Changes proposed by the agent, waiting for review](docs/ai-review.png)
+
+- **Ask** answers a question about your notes and lists its sources and every note it sent.
+- **Agent** creates, edits, renames and moves notes. It works on a copy in memory and proposes the result. It cannot delete.
+- **Edit the selection** (`Ctrl+Shift+E`): fix spelling, shorten, expand, translate or your own instruction.
+- **AI: write a Dataview query** in `Ctrl+P` writes a query, runs it on your computer and shows the count and first rows before you insert it.
+- **AI: suggest links** in `Ctrl+P` picks related notes on your computer, asks which deserve a link and proposes the ones you tick at the cursor.
+
+![A Dataview query previewed before it is inserted](docs/ai-dataview.png)
+
+Nothing is written until you accept it. The diff takes the place of the note, with accept and reject for each block, each note or all of them. A note that changed since the assistant read it is left alone. In an open note one `Ctrl+Z` takes an accepted change back, and **Undo batch** restores the last batch in the notes you have not touched since.
+
+### What is sent, and when
+
+A request is made only when you press Send, choose an action or press **Load models**.
+
+| Feature | What leaves the app |
+| :--- | :--- |
+| Ask without vault access | Your question and the note or selection you attached |
+| Ask with vault access | The above, plus the names of notes found by a search and the text of the notes the model reads |
+| Agent | Your request, attachments, note names and the text of the notes it reads or searches for |
+| Edit the selection | The selected text and the instruction |
+| Dataview query | Your request and the date. With vault access, also the tags and property names of the vault. No note text |
+| Suggest links | The open note (up to 8 KiB) and the path and first lines of up to 30 related notes |
+
+Follow-up questions include the earlier conversation. The conversation is kept in memory only and goes away with **New chat**, another folder or quitting.
+
+### Permission and exclusions
+
+Each vault starts with **Only what I attach**. Agent and link suggestions need **Let the AI read this vault**. The choice is saved outside the vault. Notes with `ai: false` in their frontmatter, folders whose name starts with a dot and the folders you exclude are never searched, read, suggested or attached. Anything you type into a question or copy into another note is sent as you wrote it.
+
+### Keys
+
+**Paste key** saves the key from the clipboard in Windows Credential Manager or the macOS Keychain. Linux reads `BLOODVAULT_BF16_KEY` or `BLOODVAULT_OPENAI_KEY`. Keys are not written to the vault, to the settings or to recovery copies, and the app shows only their last four characters. The chosen provider and model are in `%APPDATA%\BloodVault\ai.json`.
+
+### Limits of the assistant
+
+- One request at a time. A busy service is asked once more, and only before any text arrived. Two minutes without data end the request, keeping what was received.
+- Ask stops searching after 8 rounds. An agent run stops at 20 steps, 10 changed notes or 256 KiB, and what it proposed can still be reviewed.
+- Attachments, selections and each note read are limited to 32 KiB.
+- Answers can be wrong. A query that runs can still filter more or less than you asked, so read it and check the count.
+- Ollama may cut a long request without saying so. Its default window is 4k tokens under 24 GB of video memory. Raise it in Ollama's settings or with `OLLAMA_CONTEXT_LENGTH`. A model without tool support works for attachments and selection edits, not for Agent or vault search. The Ollama path is tested against a stand-in server, not yet against Ollama itself.
+- The default bf16.ai model, `deepseek/deepseek-v4.1-flash-uncensored`, is the one the features were tried with.
+
 ## Optional chat
 
-Open the speech bubble or press `Ctrl+Shift+J`. Pick Hermes or Grok, type a message and press Enter. **+ Note** attaches a snapshot of the active Markdown buffer, including unsaved edits. **+ Selection** attaches the selected text and its relative path. Remove the attachment with the cross before sending. Replies are plain text. Use **Copy** to paste one where you want it.
+The **Chat** mode of the same panel talks to Hermes or Grok. Open the speech bubble or press `Ctrl+Shift+J`. Pick Hermes or Grok, type a message and press Enter. **+ Note** attaches a snapshot of the active Markdown buffer, including unsaved edits. **+ Selection** attaches the selected text and its relative path. Remove the attachment with the cross before sending. Replies are plain text. Use **Copy** to paste one where you want it.
 
 Set the variables for the process that starts BloodVault. Keep keys outside the vault.
 
@@ -223,7 +272,8 @@ Attachments are limited to 32 KiB each. A chat holds up to 40 replies and each r
 | `Ctrl+D`, `Ctrl+Shift+D` | Today, month calendar |
 | `Ctrl+Shift+I` | Insert a template |
 | `Ctrl+Shift+L` | Tasks of the vault |
-| `Ctrl+Shift+J` | Show or hide chat |
+| `Ctrl+Shift+J` | Show or hide chat and the AI assistant |
+| `Ctrl+Shift+E` | Edit the selection with AI |
 | `Ctrl+G` | Graph of the vault |
 | `Ctrl+Shift+N` | New folder |
 | `Ctrl+N`, `F2` | New note, rename or move note |
@@ -333,7 +383,7 @@ Before the fix, BloodVault used [90.62% of one core at idle](bench/results-0.7.0
 
 File operations refuse parent segments, absolute paths, drive letters, alternate streams and device names. Relative links like `[note](../Note.md)` resolve against the index only when the destination is still inside the vault. A `[[../../secret]]` link does nothing. Junctions and symbolic links are not followed. `node_modules` and every folder whose name starts with a dot, such as `.git` and `.obsidian`, are skipped.
 
-Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. The editor contacts the network when you send a message in [optional chat](#optional-chat). The [portable](#portable-windows-updates) and [installed](#windows-installation-and-automatic-updates) Windows updaters contact GitHub separately unless disabled. Outside the vault the editor stores recovery copies, the path of the last folder, the theme, when to ask for a GitHub star, and the tabs open in each one with your place in each note, in `%APPDATA%\BloodVault`. The settings in `.obsidian` are read and never written, and which plugins you turned on, and whether scripts may run, is kept in `%APPDATA%\BloodVault` too.
+Only `http` and `https` links open, in your browser. `javascript:`, `file:` and program paths are refused. The editor contacts the network only for the [AI assistant](#ai-assistant) (bf16.ai, OpenAI or Ollama on `127.0.0.1:11434`, when you send a request or load the model list) and for a message in [optional chat](#optional-chat) (Grok, or Hermes on this computer). The assistant has no tools that reach the network, run programs or load plugins. The [portable](#portable-windows-updates) and [installed](#windows-installation-and-automatic-updates) Windows updaters contact GitHub separately unless disabled. Outside the vault the editor stores recovery copies, the path of the last folder, the theme, when to ask for a GitHub star, and the tabs open in each one with your place in each note, in `%APPDATA%\BloodVault`. The settings in `.obsidian` are read and never written, and which plugins you turned on, and whether scripts may run, is kept in `%APPDATA%\BloodVault` too. The AI provider, model and the permission and excluded folders of each vault are saved there as well.
 
 ## Limits
 

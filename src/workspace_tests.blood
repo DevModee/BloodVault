@@ -1,0 +1,87 @@
+namespace vault.workspace.tests
+
+priv fn sample() -> vault.index.Index {
+    vault.index.build([
+        vault.index.Note.new("A.md", "alpha one\nalpha two\n"),
+        vault.index.Note.new("work/B.md", "beta ferns\n"),
+        vault.index.Note.new("Secret.md", "---\nai: false\n---\nhidden ferns\n"),
+        vault.index.Note.new("Private/C.md", "private ferns\n"),
+    ], [])
+}
+
+priv fn reader() -> vault.settings.VaultAi { vault.settings.VaultAi { read: true, excluded: ["Private"] } }
+
+priv fn call(mut w: vault.workspace.Workspace, ix: vault.index.Index, name: str, args: str) -> str { w.run(name, args, ix, reader()).text.clone() }
+
+test "excluded notes never come back from any tool" {
+    let ix = sample()
+    let w = vault.workspace.Workspace {}
+    let listed = w.run("list_notes", "{}", ix, reader())
+    assert listed.text == "{\"notes\":[\"A.md\",\"work/B.md\"],\"not_listed\":0}"
+    assert call(mut w, ix, "search_notes", "{\"query\":\"ferns\"}") == "[\"work/B.md\"]"
+    for path in ["Secret.md", "Private/C.md"] {
+        assert call(mut w, ix, "read_note", "{\"path\":\"$path\"}") == "error: note is excluded"
+        assert call(mut w, ix, "replace_text", "{\"path\":\"$path\",\"old_text\":\"ferns\",\"new_text\":\"x\"}") == "error: note is excluded"
+        assert call(mut w, ix, "move_note", "{\"from\":\"$path\",\"to\":\"Z.md\"}") == "error: note is excluded"
+    }
+    assert call(mut w, ix, "create_note", "{\"path\":\"Private/New.md\",\"content\":\"x\"}") == "error: that folder is excluded"
+    assert call(mut w, ix, "move_note", "{\"from\":\"A.md\",\"to\":\"Private/A.md\"}") == "error: that folder is excluded"
+    assert w.items().is_empty()
+}
+
+test "paths outside the vault, hidden, reserved or already taken are refused" {
+    let ix = sample()
+    let w = vault.workspace.Workspace {}
+    for path in ["../x.md", "C:/x.md", "/x.md", ".obsidian/x.md", ".trash/x", "a/../../x", "CON.md", "x:y.md", ""] {
+        assert call(mut w, ix, "create_note", "{\"path\":\"$path\",\"content\":\"x\"}") == "error: invalid path"
+    }
+    for path in ["A.md", "a.md", "WORK/b"] {
+        assert call(mut w, ix, "create_note", "{\"path\":\"$path\",\"content\":\"x\"}") == "error: a note with that name already exists"
+    }
+    assert call(mut w, ix, "delete_note", "{\"path\":\"A.md\"}") == "error: unknown tool"
+    assert call(mut w, ix, "read_note", "not json") == "error: invalid path"
+    assert w.items().is_empty()
+}
+
+test "the copy keeps its own changes and replace_text needs exactly one match" {
+    let ix = sample()
+    let w = vault.workspace.Workspace {}
+    assert call(mut w, ix, "replace_text", "{\"path\":\"A.md\",\"old_text\":\"alpha\",\"new_text\":\"x\"}").contains("more than once")
+    assert call(mut w, ix, "replace_text", "{\"path\":\"A.md\",\"old_text\":\"gamma\",\"new_text\":\"x\"}").contains("was not found")
+    assert w.items().is_empty()
+    assert call(mut w, ix, "replace_text", "{\"path\":\"A.md\",\"old_text\":\"alpha one\",\"new_text\":\"first\\r\\nline\"}").starts_with("ok")
+    assert call(mut w, ix, "read_note", "{\"path\":\"A.md\"}") == "<note path=\"A.md\">\nfirst\nline\nalpha two\n\n</note>"
+
+    assert call(mut w, ix, "move_note", "{\"from\":\"A.md\",\"to\":\"work/A\"}").starts_with("ok")
+    assert call(mut w, ix, "read_note", "{\"path\":\"A.md\"}").contains("moved")
+    assert call(mut w, ix, "read_note", "{\"path\":\"work/A.md\"}").contains("first")
+    assert call(mut w, ix, "create_note", "{\"path\":\"A.md\",\"content\":\"x\"}").contains("already exists")
+    assert call(mut w, ix, "create_note", "{\"path\":\"N\",\"content\":\"# New ferns\\n\"}").starts_with("ok")
+    assert call(mut w, ix, "search_notes", "{\"query\":\"new ferns\"}").contains("N.md")
+
+    let items = w.items()
+    assert items.len() == 2
+    assert items[0].path == "A.md" && items[0].to == "work/A.md" && items[0].text == "first\nline\nalpha two\n"
+    assert items[1].path == "N.md" && items[1].created
+}
+
+test "ten notes may change in one run, and unsaved editor text is the base" {
+    let notes: Vec<vault.index.Note> = []
+    for i in 0..11 { notes.push(vault.index.Note.new("N$i.md", "old\n")) }
+    let ix = vault.index.build(move notes, [])
+    let w = vault.workspace.Workspace { open: [vault.workspace.Unsaved { path: "N0.md", text: "old typed\n" }] }
+    assert call(mut w, ix, "read_note", "{\"path\":\"N0.md\"}").contains("old typed")
+    for i in 0..10 { assert call(mut w, ix, "replace_text", "{\"path\":\"N$i.md\",\"old_text\":\"old\",\"new_text\":\"new\"}").starts_with("ok") }
+    assert !w.full
+    assert call(mut w, ix, "replace_text", "{\"path\":\"N10.md\",\"old_text\":\"old\",\"new_text\":\"new\"}").contains("10 notes")
+    assert w.full && w.items().len() == 10
+    assert w.items()[0].base == "old typed\n" && w.items()[0].text == "new typed\n"
+    assert call(mut w, ix, "replace_text", "{\"path\":\"N1.md\",\"old_text\":\"new\",\"new_text\":\"newer\"}").starts_with("ok")
+}
+
+test "files with CRLF and a byte order mark are changed as plain lines" {
+    let ix = vault.index.build([vault.index.Note.new("W.md", "\u{feff}one\r\ntwo\r\n")], [])
+    let w = vault.workspace.Workspace {}
+    assert call(mut w, ix, "replace_text", "{\"path\":\"W.md\",\"old_text\":\"one\\ntwo\",\"new_text\":\"1\\n2\"}").starts_with("ok")
+    assert w.items()[0].base == "one\ntwo\n" && w.items()[0].text == "1\n2\n"
+}

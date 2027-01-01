@@ -1,0 +1,93 @@
+namespace vault.changes.tests
+
+priv fn rejected_all(mut item: vault.changes.Item) -> str {
+    for k in 0..item.blocks.len() { item.blocks[k].decision = .Rejected }
+    item.result()
+}
+
+test "a diff rebuilds both texts exactly" {
+    let cases: Vec<(str, str)> = [
+        ("", "a\n"), ("a\n", ""), ("a", "a\n"), ("a\n", "a"), ("", ""), ("same\n", "same\n"),
+        ("one\ntwo\nthree\n", "one\nTWO\nthree\n"),
+        ("one\ntwo\nthree", "zero\none\nthree\nfour"),
+        ("á\nñ\n\n\nz\n", "á\n\nñ\nz\n"),
+        ("x\ny\nz\n", "c\nb\na\n"),
+        ("a\nb\na\nb\n", "b\na\nb\na\n"),
+    ]
+    for (old, new) in cases {
+        let item = vault.changes.Item.edit("N.md", old, new)
+        assert item.result() == new
+        assert rejected_all(mut item) == old
+    }
+    assert vault.changes.diff("a\nb\n", "a\nb\n").is_empty()
+}
+
+test "each block can be kept or left on its own" {
+    let old = "title\n\nfirst\n\nmiddle\n\nlast\n"
+    let new = "title\n\nFIRST\n\nmiddle\n\nLAST\n"
+    let item = vault.changes.Item.edit("N.md", old, new)
+    assert item.blocks.len() == 2
+    item.blocks[0].decision = .Rejected
+    assert item.result() == "title\n\nfirst\n\nmiddle\n\nLAST\n" && item.kept() == 1
+    item.blocks[0].decision = .Accepted
+    item.blocks[1].decision = .Rejected
+    assert item.result() == "title\n\nFIRST\n\nmiddle\n\nlast\n"
+}
+
+test "a very large rewrite is one block and still exact" {
+    let old = "a\n".repeat(3000)
+    let new = "b\n".repeat(3000)
+    let item = vault.changes.Item.edit("N.md", old, new)
+    assert item.blocks.len() == 1
+    assert item.result() == new && rejected_all(mut item) == old
+}
+
+test "the replacement for an open note is cut on character boundaries" {
+    let (from, to, added) = vault.changes.span("año nuevo", "año viejo")
+    assert "año nuevo"[0..from].clone() == "año " && added == "viej" && to == "año nuev".len()
+    let (a, z, mid) = vault.changes.span("né", "nè")
+    assert a == 1 && z == 3 && mid == "è"
+    let (b, y, none) = vault.changes.span("abc", "abc")
+    assert b == y && none.is_empty()
+    let (c, x, all) = vault.changes.span("aa", "aaaa")
+    assert c == 2 && x == 2 && all == "aa"
+}
+
+test "line endings normalize like a note read from disk" {
+    assert vault.changes.normal("a\r\nb\r\n") == "a\nb\n"
+    assert vault.changes.normal("\u{feff}a\r\n") == "a\n"
+    assert vault.changes.normal("a\r\nb\n") == "a\r\nb\n"
+}
+
+test "lost links, tags and code are named" {
+    let old = "see [[Plan|the plan]], [site](https://example.com) and `cfg.ini` #garden #water\n```\ncode\n```\n"
+    assert vault.changes.lost(old, old).is_empty()
+    let gone = vault.changes.lost(old, "see the plan, site and cfg.ini #garden\n")
+    assert gone.contains("[[Plan|the plan]]") && gone.contains("(https://example.com)")
+    assert gone.contains("`cfg.ini`") && gone.contains("#water") && gone.contains("```")
+    assert !gone.contains("#garden")
+}
+
+test "review rows show context, changes and what happened" {
+    let old = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n"
+    let new = "1\n2\nTHREE\n4\n5\n6\n7\n8\n9\n10\nELEVEN\n12\n"
+    let r = vault.changes.Review.new()
+    r.propose([vault.changes.Item.edit("N.md", old, new)], .Agent, "edit it")
+    assert r.shown && r.pending() == 1
+    assert r.layout(40) && !r.layout(40)
+    let seen = ""
+    for row in r.rows {
+        let sign: str = match row.kind { .Head => "H", .Part => "P", .Same => " ", .Added => "+", .Removed => "-", .Note => "N", .Gap => "~" }
+        seen.push("$sign${row.text};")
+    }
+    assert seen == "HN.md;PChange 1 of 2; 1; 2;-3;+THREE; 4; 5;~;PChange 2 of 2; 9; 10;-11;+ELEVEN; 12;~;"
+    r.decide(0, 0, false)
+    assert r.items[0].blocks[0].decision == .Rejected
+    r.decide(0, 0, false)
+    assert r.items[0].blocks[0].decision == .Open
+    r.reject(0)
+    assert r.pending() == 0 && r.layout(40)
+    assert r.rows.len() == 3 && r.rows[1].text == "Rejected. Nothing was written."
+    r.decide(0, 1, false)
+    assert r.items[0].blocks[1].decision == .Open
+}

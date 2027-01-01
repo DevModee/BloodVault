@@ -729,6 +729,8 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .PasteCanvas { path, x, y, zoom } => paste_canvas(mut s, path, x, y, zoom)
         .CanvasSave { path } => save_canvas(mut s, path)
         .CanvasUndo { path, redo } => canvas_undo(mut s, path, redo)
+        .ApplyChanges { item } => apply_changes(mut s, item)
+        .UndoChanges => undo_changes(mut s)
         .Search => search(mut s)
         .Quit => if s.dirty_tabs() == 0 { s.done = true }
             else if s.dialog is .None { s.dialog = .Unsaved(.None) }
@@ -1317,19 +1319,209 @@ priv fn finish_move(mut s: vault.app.State, edits: Vec<Pending>) needs { std.sys
     else { s.say("Moved, $count links updated") }
 }
 
-priv fn rename(mut s: vault.app.State, from: str, to: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth, std.tasks.Tasks } {
-    if s.ix.find_path(from).is_none() { s.name_error("This note is no longer in the vault"); return }
-    if s.tab_of(from) is .Some(i) && s.tabs[i].dirty { s.name_error("Save changes before moving"); return }
+/// Moves a note and updates the links to it. Returns why it did not move, if it did not.
+priv fn move_note(mut s: vault.app.State, from: str, to: str) -> Option<str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth, std.tasks.Tasks } {
+    if s.ix.find_path(from).is_none() { return .Some("This note is no longer in the vault") }
+    if s.tab_of(from) is .Some(i) && s.tabs[i].dirty { return .Some("Save changes before moving") }
     let edits: Vec<Pending> = []
     match prepare(s, from, to) {
         .Ok(plan) => edits = move plan
-        .Err(why) => { s.name_error(why); return }
+        .Err(why) => return .Some(why.clone())
     }
-    if vault.disk.rename(s.root, from, to) is .Some(why) { s.name_error(why); return }
+    if vault.disk.rename(s.root, from, to) is .Some(why) { return .Some(why) }
     if s.tab_of(from) is .Some(i) { s.tabs[i].path = to.clone() }
     for k in 0..s.past.len() { if s.past[k] == from { s.past[k] = to.clone() } }
-    s.dialog = .None
     finish_move(mut s, edits)
+    .None
+}
+
+priv fn rename(mut s: vault.app.State, from: str, to: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth, std.tasks.Tasks } {
+    match move_note(mut s, from, to) {
+        .Some(why) => s.name_error(why)
+        .None => s.dialog = .None
+    }
+}
+
+/// The text of a note as it is now: from its tab, or from disk.
+priv fn text_of(s: vault.app.State, path: str) -> Option<str> needs { std.sys.Fs } {
+    if s.tab_of(path) is .Some(i) { return .Some(s.tabs[i].buf.text.clone()) }
+    let d = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => return .None }
+    .Some(d.text.clone())
+}
+
+/// Puts `text` into the open note as one undo step and writes it. False when it stayed in the
+/// editor because it could not be written.
+priv fn put_open(mut s: vault.app.State, i: u64, path: str, text: str) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth } {
+    let (from, to, added) = vault.changes.span(s.tabs[i].buf.text, text)
+    s.tabs[i].buf.seal()
+    s.tabs[i].buf.replace(from, to, added)
+    s.tabs[i].buf.seal()
+    s.tabs[i].touch()
+    s.suggest = .None
+    save(mut s, path, false, true)
+}
+
+/// Writes the text of proposal `k`. Moving it comes later, once every text is written.
+priv fn apply_text(mut s: vault.app.State, k: u64) -> std.Result<vault.changes.Done, vault.changes.Status> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth } {
+    let path = s.review.items[k].path.clone()
+    let done = vault.changes.Done { path: path.clone(), to: s.review.items[k].to.clone() }
+    if s.review.items[k].created {
+        if vault.changes.note_path(path) != .Some(path.clone()) { return .Err(.Failed("that path is not allowed")) }
+        let text = s.review.items[k].result()
+        if text.is_empty() { return .Err(.Rejected) }
+        if s.ix.find_path(path) is .Some(_) { return .Err(.Failed("a note with that name already exists")) }
+        match vault.disk.create(s.root, path, text) {
+            .Done(_) => {}
+            .Failed(why) => return .Err(.Failed(why.clone()))
+            .Conflict => return .Err(.Stale)
+        }
+        learn(mut s, path, text)
+        done.after = move text
+        done.created = true
+        return .Ok(move done)
+    }
+    if s.review.items[k].kept() == 0 && done.to.is_empty() { return .Err(.Rejected) }
+    let d = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => return .Err(.Stale) }
+    if d.read_only { return .Err(.Failed("this file is not UTF-8 text")) }
+    if s.tab_of(path) is .Some(i) {
+        if s.tabs[i].canvas is .Some(_) { return .Err(.Failed("this file is not a note")) }
+        // Another program wrote the note since the tab read it.
+        if d.stamp != s.tabs[i].stamp { return .Err(.Stale) }
+        let current = s.tabs[i].buf.text.clone()
+        let text = s.review.items[k].target(current) ?? return .Err(.Stale)
+        done.before = current.clone()
+        done.after = text.clone()
+        done.edited = text != current
+        if done.edited && !put_open(mut s, i, path, text) { s.review.notice = "${path} is changed in the editor but not saved yet." }
+        return .Ok(move done)
+    }
+    let current = d.text.clone()
+    let text = s.review.items[k].target(current) ?? return .Err(.Stale)
+    done.before = current.clone()
+    done.after = text.clone()
+    done.edited = text != current
+    if done.edited {
+        d.text = text.clone()
+        match vault.disk.save(s.root, path, d, false, true) {
+            .Done(_) => learn(mut s, path, text)
+            .Conflict => return .Err(.Stale)
+            .Failed(why) => return .Err(.Failed(why.clone()))
+        }
+    }
+    .Ok(move done)
+}
+
+/// Writes the accepted proposals, all of them or the one at `which`.
+priv fn apply_changes(mut s: vault.app.State, which: Option<u64>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth, std.tasks.Tasks } {
+    s.review.notice = ""
+    let failed: u64 = 0
+    let applied: Vec<vault.changes.Done> = []
+    let rows: Vec<u64> = []
+    for k in 0..s.review.items.len() {
+        if which is .Some(only) && only != k { continue }
+        if s.review.items[k].status != .Pending { continue }
+        match apply_text(mut s, k) {
+            .Ok(done) => {
+                applied.push(done)
+                rows.push(k)
+                s.review.mark(k, .Applied)
+            }
+            .Err(why) => {
+                if !(why is .Rejected) { failed += 1 }
+                s.review.mark(k, why)
+            }
+        }
+    }
+    // Moving rewrites links, also in notes of this batch. Remember which of the notes written
+    // earlier are still as they were left, so undo can tell that rewrite from a later edit.
+    let mine: Vec<bool> = []
+    for done in s.review.batch { mine.push(text_of(s, done.now_at()) == .Some(done.after.clone())) }
+    // Moving waits until every text is on disk.
+    for n in 0..applied.len() {
+        if applied[n].to.is_empty() { continue }
+        let from = applied[n].path.clone()
+        let to = applied[n].to.clone()
+        let problem: Option<str> = if vault.changes.note_path(to) != .Some(to.clone()) { .Some("that path is not allowed") }
+            else if text_of(s, from) != .Some(applied[n].after.clone()) { .Some("it changed since it was read") }
+            else { move_note(mut s, from, to) }
+        if problem is .Some(why) {
+            failed += 1
+            let said: str = if applied[n].edited { "edited but not moved: $why" } else { "not moved: $why" }
+            s.review.mark(rows[n], .Failed(said))
+        } else {
+            applied[n].moved = true
+        }
+    }
+    for k in 0..s.review.batch.len() {
+        if !mine[k] { continue }
+        if text_of(s, s.review.batch[k].now_at()) is .Some(text) { s.review.batch[k].after = text }
+    }
+    for n in 0..applied.len() {
+        if text_of(s, applied[n].now_at()) is .Some(text) { applied[n].after = text }
+    }
+    let count: u64 = 0
+    for done in move applied {
+        if !(done.edited || done.created || done.moved) { continue }
+        count += 1
+        s.review.record(move done)
+    }
+    if failed > 0 { s.say("Applied $count, $failed not applied. See the review", true) }
+    else if count > 0 { s.say("Applied changes to $count ${if count == 1 { "note" } else { "notes" }}") }
+    if failed == 0 && s.review.origin.from_card() && s.review.pending() == 0 {
+        s.review.shown = false
+        s.grab = true
+    }
+}
+
+/// Takes the last batch back from the notes nobody touched since.
+priv fn undo_changes(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth, std.tasks.Tasks } {
+    let batch = std.mem.replace(mut s.review.batch, [])
+    if batch.is_empty() { return }
+    let kept: Vec<str> = []
+    let n = batch.len()
+    // Checked before anything moves, because moving back rewrites links in these notes too.
+    let clean: Vec<bool> = []
+    for done in batch {
+        let path = done.now_at()
+        let dirty = s.tab_of(path) is .Some(i) && s.tabs[i].dirty
+        let same = !dirty && text_of(s, path) == .Some(done.after.clone())
+        if !same { kept.push(path) }
+        clean.push(same)
+    }
+    // New notes go first, then moves in reverse, then the old texts.
+    for k in 0..n {
+        if !batch[k].created || !clean[k] { continue }
+        let path = batch[k].path.clone()
+        if vault.disk.trash(s.root, path) is .Some(_) { kept.push(path); continue }
+        s.forget(path)
+    }
+    for back in 0..n {
+        let at = n - 1 - back
+        if !batch[at].moved || !clean[at] { continue }
+        let to = batch[at].to.clone()
+        if move_note(mut s, to, batch[at].path.clone()) is .Some(_) {
+            kept.push(to)
+            clean[at] = false
+        }
+    }
+    for back in 0..n {
+        let done = batch[n - 1 - back]
+        if done.created || !done.edited || !clean[n - 1 - back] { continue }
+        let path = done.path.clone()
+        let d = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => { kept.push(path); continue } }
+        if s.tab_of(path) is .Some(i) {
+            if d.stamp != s.tabs[i].stamp || !put_open(mut s, i, path, done.before) { kept.push(path) }
+        } else {
+            d.text = done.before.clone()
+            if vault.disk.save(s.root, path, d, false, true) is .Done(_) { learn(mut s, path, done.before) }
+            else { kept.push(path) }
+        }
+    }
+    for k in 0..s.review.items.len() {
+        if s.review.items[k].status == .Applied && !kept.contains(s.review.items[k].path) { s.review.mark(k, .Undone) }
+    }
+    s.review.notice = if kept.is_empty() { "The batch was undone." } else { "Changed since, so left as they are: ${std.text.join(kept, ", ")}" }
+    s.say(s.review.notice.clone(), !kept.is_empty())
 }
 
 /// Answers the palette. The time covers matching and ranking every note.

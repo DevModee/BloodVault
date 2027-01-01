@@ -304,3 +304,28 @@ test "a table too wide for its pane shows every property under its note" {
         assert narrow.contains("last:|here") && narrow.contains("pages: Sum 412")
     }
 }
+
+test "the AI cards stay out of bases and Escape closes them before the AI settings" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "one\n")?
+        put(root, "Books.base", "views:\n  - type: table\n    name: All\n")?
+        let s = start(root)?
+        s.ai = vault.settings.Settings { provider: .Some(.Ollama), ollama_model: "m" }
+        send(mut s, .Open { path: "Books.base", fresh: false, line: .None })
+        send(mut s, .SetMode(.Split))
+        send(mut s, .QueryOpen)
+        assert s.assist.card is .None && s.note.contains("not in bases")
+        send(mut s, .Open { path: "A.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        send(mut s, .SettingsAi)
+        send(mut s, .QueryOpen)
+        assert s.assist.card is .Some(_) && s.chat.settings
+        send(mut s, .Escape)
+        assert s.assist.card is .None && s.chat.settings
+        send(mut s, .Escape)
+        assert !s.chat.settings
+    }
+}

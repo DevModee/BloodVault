@@ -1,0 +1,424 @@
+/// Proposed changes to notes, waiting for the user. Pure: the line diff, the decisions and the
+/// text they add up to. `vault.work` is the only place that writes them.
+namespace vault.changes
+
+/// Unchanged lines shown around a change.
+pub const CONTEXT: u64 = 2
+/// Past this many line pairs the middle of a diff is shown as one block.
+priv const TABLE_LIMIT: u64 = 4_000_000
+pub const ROW_H: f32 = 24.0
+
+@derive(Copy, Eq, Show)
+pub enum Decision { Open, Accepted, Rejected }
+
+/// `old_len` lines from `old_at` become `new_len` lines from `new_at`.
+@derive(Copy, Eq, Show)
+pub struct Block {
+    pub old_at: u64
+    pub old_len: u64
+    pub new_at: u64
+    pub new_len: u64
+    pub decision: Decision = .Open
+}
+
+@derive(Eq, Show)
+pub enum Status {
+    Pending
+    Applied
+    Rejected
+    Undone
+    /// The note is not what it was when the change was computed. Nothing was written.
+    Stale
+    Failed { why: str }
+}
+
+/// Where an inline change goes: `old` at byte `at` becomes `new`.
+pub struct Spot { pub at: u64, pub old: str, pub new: str }
+
+/// Everything proposed for one note.
+pub struct Item {
+    pub path: str
+    /// Where the note moves to, empty when it stays.
+    pub to: str = ""
+    /// The text the change was computed from, with `\n` line endings.
+    pub base: str = ""
+    pub text: str = ""
+    pub created: bool = false
+    pub spot: Option<Spot> = .None
+    pub blocks: Vec<Block> = []
+    pub status: Status = .Pending
+    /// Something worth reading before accepting.
+    pub warning: str = ""
+}
+
+/// One change that reached the note, kept so the batch can be taken back.
+pub struct Done {
+    pub path: str
+    pub to: str = ""
+    pub before: str = ""
+    pub after: str = ""
+    pub created: bool = false
+    pub edited: bool = false
+    pub moved: bool = false
+}
+
+/// Where the note is once the batch is written.
+pub fn Done.now_at(d: Done) -> str { if d.moved { d.to.clone() } else { d.path.clone() } }
+
+@derive(Copy, Eq, Show)
+pub enum Origin { Agent, Inline, Link }
+
+/// True for a change the user just asked for on the open note: Enter accepts it, Escape drops it.
+pub fn Origin.from_card(o: Origin) -> bool { o == .Inline || o == .Link }
+
+@derive(Copy, Eq, Show)
+pub enum RowKind { Head, Note, Part, Same, Added, Removed, Gap }
+
+pub struct Row {
+    pub kind: RowKind = .Gap
+    pub item: u64 = 0
+    pub block: u64 = 0
+    pub text: str = ""
+}
+
+pub struct Review {
+    pub items: Vec<Item> = []
+    pub origin: Origin = .Agent
+    /// What was asked, so it can be asked again.
+    pub prompt: str = ""
+    /// The review takes the place of the note.
+    pub shown: bool = false
+    /// The last applied batch.
+    pub batch: Vec<Done> = []
+    pub notice: str = ""
+    pub y: f32 = 0.0
+    pub rows: Vec<Row> = []
+    pub rev: u64 = 1
+    priv drawn: u64 = 0
+    priv cols: u64 = 0
+    /// The next applied change starts a new batch.
+    priv closed: bool = false
+}
+
+/// The same line ending rule as `vault.disk.decode`: only a text that uses `\r\n` everywhere is
+/// converted.
+pub fn normal(text: str) -> str {
+    let body = if text.starts_with("\u{feff}") { text[3..text.len()].clone() } else { text.clone() }
+    let feeds = std.bytes.count_byte(body, '\n')
+    if feeds > 0 && body.count("\r\n") == feeds { body.replace("\r\n", "\n") } else { move body }
+}
+
+/// Byte ranges of the lines of `text`, each with its newline, so they join back exactly.
+pub fn line_spans(text: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let n = text.len()
+    let at: u64 = 0
+    while at < n {
+        let end = std.bytes.find_byte(text, at, n, '\n')
+        let next = if end < n { end + 1 } else { n }
+        out.push((at, next))
+        at = next
+    }
+    out
+}
+
+priv fn same(a: str, x: (u64, u64), b: str, y: (u64, u64)) -> bool {
+    x.1 - x.0 == y.1 - y.0 && a[x.0..x.1] == b[y.0..y.1]
+}
+
+/// The blocks that turn `old` into `new`, in order.
+pub fn diff(old: str, new: str) -> Vec<Block> {
+    let a = line_spans(old)
+    let b = line_spans(new)
+    let head: u64 = 0
+    while head < a.len() && head < b.len() && same(old, a[head], new, b[head]) { head += 1 }
+    let tail: u64 = 0
+    while tail < a.len() - head && tail < b.len() - head && same(old, a[a.len() - 1 - tail], new, b[b.len() - 1 - tail]) { tail += 1 }
+    let m = a.len() - head - tail
+    let n = b.len() - head - tail
+    let out: Vec<Block> = []
+    if m == 0 && n == 0 { return out }
+    if m == 0 || n == 0 || m > TABLE_LIMIT / std.num.max(n, 1) {
+        out.push(Block { old_at: head, old_len: m, new_at: head, new_len: n })
+        return out
+    }
+    // Longest common run of lines, filled from the end so the walk goes forwards.
+    let w = n + 1
+    let table: Vec<u32> = Vec.with_capacity((m + 1) * w)
+    for _ in 0..(m + 1) * w { table.push(0) }
+    for back_i in 0..m {
+        let i = m - 1 - back_i
+        for back_j in 0..n {
+            let j = n - 1 - back_j
+            table[i * w + j] = if same(old, a[head + i], new, b[head + j]) { table[(i + 1) * w + j + 1] + 1 }
+                else { std.num.max(table[(i + 1) * w + j], table[i * w + j + 1]) }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    let from_i: u64 = 0
+    let from_j: u64 = 0
+    loop {
+        let equal = i < m && j < n && same(old, a[head + i], new, b[head + j])
+        if equal || (i == m && j == n) {
+            if i > from_i || j > from_j {
+                out.push(Block { old_at: head + from_i, old_len: i - from_i, new_at: head + from_j, new_len: j - from_j })
+            }
+            if !equal { break }
+            i += 1
+            j += 1
+            from_i = i
+            from_j = j
+        } else if j == n || (i < m && table[(i + 1) * w + j] >= table[i * w + j + 1]) {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    out
+}
+
+/// A change to a note that exists.
+pub fn Item.edit(path: str, base: str, text: str) -> Item {
+    Item { path: path.clone(), base: base.clone(), text: text.clone(), blocks: diff(base, text) }
+}
+
+/// A new note.
+pub fn Item.create(path: str, text: str) -> Item {
+    Item { path: path.clone(), text: text.clone(), created: true, blocks: diff("", text) }
+}
+
+/// A replacement of `old` at byte `at` of `base`.
+pub fn Item.inline(path: str, base: str, at: u64, old: str, new: str) -> Item {
+    let text = "${base[0..at]}$new${base[at + old.len()..base.len()]}"
+    let item = Item.edit(path, base, text)
+    item.spot = .Some(Spot { at, old: old.clone(), new: new.clone() })
+    item
+}
+
+/// The text after the blocks that were not rejected.
+pub fn Item.result(item: Item) -> str {
+    let a = line_spans(item.base)
+    let b = line_spans(item.text)
+    let out = std.text.with_capacity(std.num.max(item.base.len(), item.text.len()))
+    let at: u64 = 0
+    for k in 0..item.blocks.len() {
+        let c = item.blocks[k]
+        for i in at..c.old_at { out.push(item.base[a[i].0..a[i].1]) }
+        if c.decision == .Rejected {
+            for i in c.old_at..c.old_at + c.old_len { out.push(item.base[a[i].0..a[i].1]) }
+        } else {
+            for j in c.new_at..c.new_at + c.new_len { out.push(item.text[b[j].0..b[j].1]) }
+        }
+        at = c.old_at + c.old_len
+    }
+    for i in at..a.len() { out.push(item.base[a[i].0..a[i].1]) }
+    out
+}
+
+/// How many blocks would be written.
+pub fn Item.kept(item: Item) -> u64 {
+    let n: u64 = 0
+    for c in item.blocks { if c.decision != .Rejected { n += 1 } }
+    n
+}
+
+/// What the note should say once this is accepted, given what it says now. `.None` when it is
+/// no longer the text the change was computed from.
+pub fn Item.target(item: Item, current: str) -> Option<str> {
+    if current == item.base { return .Some(item.result()) }
+    // An inline change only needs its own text to still be where it was.
+    let spot = match item.spot { .Some(x) => x, .None => return .None }
+    if item.kept() == 0 { return .Some(current.clone()) }
+    if item.kept() != item.blocks.len() { return .None }
+    let end = spot.at + spot.old.len()
+    if end > current.len() || !current.is_char_boundary(spot.at) || !current.is_char_boundary(end) { return .None }
+    if current[spot.at..end] != spot.old { return .None }
+    .Some("${current[0..spot.at]}${spot.new}${current[end..current.len()]}")
+}
+
+/// A path the AI may create or move a note to: Markdown, inside the vault and outside the
+/// folders the index skips.
+pub fn note_path(raw: str) -> Option<str> {
+    let path = vault.path.clean_note(raw)?
+    for part in path.split("/") { if vault.path.is_ignored_dir(part.clone()) { return .None } }
+    .Some(path)
+}
+
+/// The one replacement that turns `old` into `new`, cut on character boundaries.
+pub fn span(old: str, new: str) -> (u64, u64, str) {
+    let n = std.num.min(old.len(), new.len())
+    let head: u64 = 0
+    while head < n && old.byte(head) == new.byte(head) { head += 1 }
+    while head > 0 && !(old.is_char_boundary(head) && new.is_char_boundary(head)) { head -= 1 }
+    let tail: u64 = 0
+    while tail < n - head && old.byte(old.len() - 1 - tail) == new.byte(new.len() - 1 - tail) { tail += 1 }
+    while tail > 0 && !(old.is_char_boundary(old.len() - tail) && new.is_char_boundary(new.len() - tail)) { tail -= 1 }
+    (head, old.len() - tail, new[head..new.len() - tail].clone())
+}
+
+/// Links, tags and code of a note, as they are written.
+priv fn marks(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '[' && i + 1 < n && text.byte(i + 1) == '[' {
+            let end = vault.scan.wikilink_end(text, i)
+            if end > i { out.push(text[i..end].clone()); i = end; continue }
+        }
+        if b == ']' && i + 1 < n && text.byte(i + 1) == '(' {
+            let end = std.bytes.find_byte(text, i + 2, n, ')')
+            if end < n { out.push(text[i + 1..end + 1].clone()); i = end + 1; continue }
+        }
+        if b == '`' {
+            let run: u64 = 1
+            while i + run < n && text.byte(i + run) == '`' { run += 1 }
+            if run >= 3 { out.push("```"); i += run; continue }
+            let end = std.bytes.find_byte(text, i + run, n, '`')
+            if end < n { out.push(text[i..end + 1].clone()); i = end + 1; continue }
+        }
+        if b == '#' && (i == 0 || text.byte(i - 1) <= 32 || text.byte(i - 1) == '(') {
+            let end = i + 1
+            while end < n && vault.scan.is_tag_byte(text.byte(end)) { end += 1 }
+            if end > i + 1 { out.push(text[i..end].clone()); i = end; continue }
+        }
+        i += 1
+    }
+    out
+}
+
+/// What `old` held that `new` no longer does.
+pub fn lost(old: str, new: str) -> Vec<str> {
+    let have = marks(new)
+    let out: Vec<str> = []
+    for m in marks(old) {
+        let found = false
+        for i in 0..have.len() {
+            if have[i] != m { continue }
+            have[i] = ""
+            found = true
+            break
+        }
+        if !found && !out.contains(m.clone()) { out.push(m.clone()) }
+    }
+    out
+}
+
+pub fn Review.new() -> Review { Review {} }
+
+pub fn Review.pending(r: Review) -> u64 {
+    let n: u64 = 0
+    for item in r.items { if item.status == .Pending { n += 1 } }
+    n
+}
+
+/// Shows a new set of proposals. The last applied batch can still be undone.
+pub fn Review.propose(mut r: Review, move items: Vec<Item>, origin: Origin, prompt: str) {
+    r.items = move items
+    r.origin = origin
+    r.prompt = prompt.clone()
+    r.shown = !r.items.is_empty()
+    r.notice = ""
+    r.y = 0.0
+    r.closed = true
+    r.rev += 1
+}
+
+/// Remembers a change that reached a note.
+pub fn Review.record(mut r: Review, move done: Done) {
+    if r.closed { r.batch.clear(); r.closed = false }
+    r.batch.push(move done)
+    r.rev += 1
+}
+
+pub fn Review.decide(mut r: Review, item: u64, block: u64, accept: bool) {
+    if item >= r.items.len() || r.items[item].status != .Pending || block >= r.items[item].blocks.len() { return }
+    let want: Decision = if accept { .Accepted } else { .Rejected }
+    r.items[item].blocks[block].decision = if r.items[item].blocks[block].decision == want { .Open } else { want }
+    r.rev += 1
+}
+
+pub fn Review.reject(mut r: Review, item: u64) {
+    if item >= r.items.len() || r.items[item].status != .Pending { return }
+    r.items[item].status = .Rejected
+    r.rev += 1
+}
+
+pub fn Review.reject_all(mut r: Review) {
+    for i in 0..r.items.len() { r.reject(i) }
+}
+
+pub fn Review.mark(mut r: Review, item: u64, move status: Status) {
+    if item >= r.items.len() { return }
+    r.items[item].status = move status
+    r.rev += 1
+}
+
+priv fn Review.put(mut r: Review, kind: RowKind, item: u64, block: u64, text: str, cols: u64) {
+    if !(kind == .Same || kind == .Added || kind == .Removed) {
+        r.rows.push(Row { kind, item, block, text: text.clone() })
+        return
+    }
+    let line = text.clone()
+    while line.ends_with("\n") || line.ends_with("\r") { line = line[0..line.len() - 1].clone() }
+    for row in vault.edit.wrap(line, cols) {
+        r.rows.push(Row { kind, item, block, text: line[row.start..row.end].clone() })
+    }
+}
+
+priv fn status_text(item: Item) -> str {
+    match item.status {
+        .Pending => ""
+        .Applied => "Applied."
+        .Rejected => "Rejected. Nothing was written."
+        .Undone => "Undone."
+        .Stale => "Changed since it was read. Nothing was written."
+        .Failed(why) => "Not applied: $why"
+    }
+}
+
+/// Builds the rows of the review for a pane `cols` characters wide.
+pub fn Review.layout(mut r: Review, cols: u64) -> bool {
+    if r.drawn == r.rev && r.cols == cols { return false }
+    r.drawn = r.rev
+    r.cols = cols
+    r.rows.clear()
+    for k in 0..r.items.len() {
+        let title: str = if !r.items[k].to.is_empty() { "${r.items[k].path}  \u{2192}  ${r.items[k].to}" } else { r.items[k].path.clone() }
+        r.put(.Head, k, 0, title, cols)
+        let state = status_text(r.items[k])
+        if !state.is_empty() { r.put(.Note, k, 0, state, cols) }
+        if r.items[k].status != .Pending { r.put(.Gap, k, 0, "", cols); continue }
+        if r.items[k].created { r.put(.Note, k, 0, "New note.", cols) }
+        if !r.items[k].to.is_empty() { r.put(.Note, k, 0, "Moves the note and updates the links to it.", cols) }
+        if !r.items[k].warning.is_empty() {
+            let warning = r.items[k].warning.clone()
+            r.put(.Note, k, 0, warning, cols)
+        }
+        let base = r.items[k].base.clone()
+        let text = r.items[k].text.clone()
+        let a = line_spans(base)
+        let b = line_spans(text)
+        let shown: u64 = 0
+        for c in 0..r.items[k].blocks.len() {
+            let x = r.items[k].blocks[c]
+            let from = std.num.max(shown, if x.old_at > CONTEXT { x.old_at - CONTEXT } else { 0 })
+            if from > shown && c > 0 { r.put(.Gap, k, c, "", cols) }
+            r.put(.Part, k, c, "Change ${c + 1} of ${r.items[k].blocks.len()}", cols)
+            for i in from..x.old_at { r.put(.Same, k, c, base[a[i].0..a[i].1].clone(), cols) }
+            for i in x.old_at..x.old_at + x.old_len { r.put(.Removed, k, c, base[a[i].0..a[i].1].clone(), cols) }
+            for j in x.new_at..x.new_at + x.new_len { r.put(.Added, k, c, text[b[j].0..b[j].1].clone(), cols) }
+            let end = x.old_at + x.old_len
+            let next = if c + 1 < r.items[k].blocks.len() { r.items[k].blocks[c + 1].old_at } else { a.len() }
+            let until = std.num.min(next, end + CONTEXT)
+            for i in end..until { r.put(.Same, k, c, base[a[i].0..a[i].1].clone(), cols) }
+            shown = until
+        }
+        r.put(.Gap, k, 0, "", cols)
+    }
+    true
+}
+
+pub fn Review.height(r: Review) -> f32 { r.rows.len().to_f32() * ROW_H + 16.0 }

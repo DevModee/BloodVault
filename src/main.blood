@@ -114,6 +114,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
             if vault.work.run(mut s, host) { dirty = true }
             if s.chat.poll_ai(s.ix, s.ai_vault) { dirty = true }
             if s.chat.poll() { dirty = true }
+            if s.take_assist() { dirty = true }
             if s.sync(mut fonts) { dirty = true }
         }
         // Text gets the I-beam and links the hand. A dialog or a list over them takes the arrow.
@@ -166,7 +167,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
         if idle.redraw(now_ms) { dirty = true }
         if dirty { r.invalidate_all(); r.wake_now() }
         // Look more often while there is text to write.
-        r.set_idle_wait_ms(if s.chat.waiting || s.chat.ai_waiting || s.picking || s.opening { 120 } else if s.unsaved_mark() != 0 { 200 } else if !idle.checked { 500 } else { 2000 })
+        r.set_idle_wait_ms(if s.chat.waiting || s.chat.ai_waiting || s.chat.once_waiting || s.picking || s.opening { 120 } else if s.unsaved_mark() != 0 { 200 } else if !idle.checked { 500 } else { 2000 })
         if s.done { r.request_quit() }
     }
     vault.ai.Transport.drop()
