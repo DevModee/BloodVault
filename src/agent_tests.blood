@@ -490,3 +490,29 @@ test "app routes Ask drafts, sends, copies and stops without starting a request"
     assert !s.chat.busy() && s.chat.ask.draft == "Hola" && s.chat.ask.turns.is_empty()
     assert s.chat.ask.error == "Stopped waiting. The request may still run."
 }
+
+test "the reply stays in the conversation for the next question" {
+    let ix = sample()
+    let ai = vault.settings.VaultAi { read: true }
+    let s = vault.agent.Session.new()
+    s.set_draft("first")
+    assert s.submit(ix, ai)
+    s.begin_response()
+    s.show_stream("See [[Garden.md]].")
+    assert s.finish_answer(ix, ai)
+    assert s.messages.len() == 2 && s.messages[1].role == "assistant" && s.messages[1].content == "See [[Garden.md]]."
+    s.set_draft("second")
+    assert s.submit(ix, ai)
+    assert s.request("m").contains("See [[Garden.md]].")
+}
+
+test "agent mode needs vault access and offers no way to delete" {
+    let ix = sample()
+    let s = vault.agent.Session.new()
+    s.set_draft("tidy up")
+    assert !s.submit(ix, vault.settings.VaultAi {}, true)
+    assert s.error.contains("vault access") && s.messages.is_empty()
+    assert s.submit(ix, vault.settings.VaultAi { read: true }, true)
+    let sent = s.request("m")
+    assert sent.contains("replace_text") && sent.contains("move_note") && !sent.contains("delete_note")
+}
