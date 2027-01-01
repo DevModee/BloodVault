@@ -529,3 +529,23 @@ test "the round after the last tool round asks for words, not tools" {
     }
     assert s.request("m").contains("\"tool_choice\":\"none\"")
 }
+
+test "a conversation cannot carry notes past a tighter permission or a new exclusion" {
+    let ix = sample()
+    let open = vault.settings.VaultAi { read: true }
+    let s = vault.agent.Session.new()
+    s.set_draft("garden?")
+    assert s.submit(ix, open)
+    s.begin_response()
+    assert s.take_tools("", [call("a", "read_note", "{\"path\":\"Garden.md\"}")], ix, open)
+    s.show_stream("Tomatoes.")
+    assert s.finish_answer(ix, open)
+    s.set_draft("more")
+    for now in [vault.settings.VaultAi {}, vault.settings.VaultAi { read: true, excluded: ["Work"] }] {
+        assert !s.submit(ix, now)
+        assert s.error.contains("new chat") && s.turns.len() == 1
+    }
+    let hidden = vault.index.build([vault.index.Note.new("Garden.md", "---\nai: false\n---\ntomatoes")], [])
+    assert !s.submit(hidden, open)
+    assert s.submit(ix, open)
+}

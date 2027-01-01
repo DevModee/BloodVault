@@ -67,6 +67,8 @@ pub struct Session {
     priv sent_mark: u64 = 0
     priv read_mark: u64 = 0
     priv base: str = ""
+    /// The permission and exclusions the conversation was built under.
+    priv rules: vault.settings.VaultAi = vault.settings.VaultAi {}
 }
 
 pub fn Session.new() -> Session { Session {} }
@@ -125,12 +127,27 @@ pub fn Session.note_read(mut s: Session, path: str) {
     s.note_sent(path)
 }
 
+/// True when the earlier conversation, which goes with every question, holds something the
+/// settings or a note no longer allow.
+priv fn Session.stale_context(s: Session, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) -> bool {
+    if s.turns.is_empty() { return false }
+    if s.rules.read {
+        if !vault_ai.read { return true }
+        for folder in vault_ai.excluded { if !s.rules.excluded.contains(folder) { return true } }
+    }
+    for path in s.sent {
+        if note_for(ix, path) is .Some(n) && vault.settings.excluded(ix.notes[n.to_u64()].path, ix.notes[n.to_u64()].text, vault_ai.excluded) { return true }
+    }
+    false
+}
+
 /// Starts a question. Returns false (with `error` set) when it cannot be sent.
 pub fn Session.submit(mut s: Session, ix: vault.index.Index, vault_ai: vault.settings.VaultAi, acting: bool = false, move open: Vec<vault.workspace.Unsaved> = []) -> bool {
     s.error = ""
     if s.busy() { return false }
     if s.draft.trim().is_empty() { return false }
     if acting && !vault_ai.read { s.error = "Agent needs vault access. Turn it on in AI settings."; return false }
+    if s.stale_context(ix, vault_ai) { s.error = "AI access changed. Start a new chat."; return false }
     if s.draft.len() > MAX_QUESTION_BYTES { s.error = "Keep the message under 8 KiB."; return false }
     if s.turns.len() >= MAX_TURNS { s.error = "40 replies. Start a new chat."; return false }
     let draft = s.draft.clone()
@@ -159,6 +176,7 @@ pub fn Session.submit(mut s: Session, ix: vault.index.Index, vault_ai: vault.set
     s.steps = 0
     s.limit = if acting { AGENT_STEPS } else { ASK_STEPS }
     s.read_vault = vault_ai.read
+    s.rules = vault.settings.VaultAi { read: vault_ai.read, excluded: vault_ai.excluded.clone() }
     s.acting = acting
     s.work = vault.workspace.Workspace { open: move open }
     s.asked = draft.clone()
