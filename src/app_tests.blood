@@ -2000,3 +2000,85 @@ test "switching vaults drops pending changes without writing them" {
         assert get(root, "one/A.md")? == "a\n" && !std.sys.Fs.exists("$root/one/N.md")? && !std.sys.Fs.exists("$root/two/N.md")?
     }
 }
+
+/// Answers the waiting one-off request as a provider would.
+priv fn answer(mut s: vault.app.State, content: str, finish: str) {
+    let body = "data: {\"choices\":[{\"delta\":{\"content\":${std.json.encode(content)}}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"$finish\"}]}\n\ndata: [DONE]\n\n"
+    s.chat.feed_once(std.bytes.of_str(body).view_of())
+    s.chat.finish_once(200)
+    let _ = s.take_assist()
+}
+
+priv fn pick(mut s: vault.app.State, what: str) {
+    let i = s.active
+    let at = s.tabs[i].buf.text.find(what) ?? 0
+    s.tabs[i].buf.place(at, false)
+    s.tabs[i].buf.place(at + what.len(), true)
+}
+
+test "an inline edit sends only the selection and is written after review" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "secret plan\n\nteh [[Home]] item\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        s.ai = vault.settings.Settings { provider: .Some(.Ollama), ollama_model: "m" }
+        send(mut s, .Idle)
+        send(mut s, .InlineOpen)
+        assert s.assist.card is .None && s.note.contains("select")
+
+        send(mut s, .SetMode(.Write))
+        pick(mut s, "teh [[Home]] item")
+        send(mut s, .InlineOpen)
+        assert s.assist.card is .Some(_) && s.chat.once_request().is_empty()
+        send(mut s, .InlineRun(.Fix))
+        let sent = s.chat.once_request()
+        assert sent.contains("teh [[Home]] item") && !sent.contains("secret plan")
+        assert s.assist.busy
+
+        answer(mut s, "the item", "stop")
+        assert s.assist.card is .None && s.review.shown && s.review.pending() == 1
+        assert s.review.items[0].warning.contains("[[Home]]")
+        assert get(root, "A.md")? == "secret plan\n\nteh [[Home]] item\n"
+        send(mut s, .ReviewAcceptAll)
+        assert get(root, "A.md")? == "secret plan\n\nthe item\n"
+    }
+}
+
+test "an inline reply is dropped when the text changed, was cut or the note is excluded" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "teh item\n")?
+        put(root, "P.md", "---\nai: false\n---\nhidden words\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        s.ai = vault.settings.Settings { provider: .Some(.Ollama), ollama_model: "m" }
+        send(mut s, .Idle)
+        send(mut s, .Open { path: "A.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+
+        pick(mut s, "teh")
+        send(mut s, .InlineOpen)
+        send(mut s, .InlineRun(.Fix))
+        answer(mut s, "the", "length")
+        assert s.assist.error.contains("cut off") && s.review.items.is_empty()
+
+        send(mut s, .InlineRun(.Fix))
+        s.tabs[s.active].buf.place(0, false)
+        send(mut s, .Edit(.Insert("x ")))
+        answer(mut s, "the", "stop")
+        assert s.assist.error.contains("changed") && s.review.items.is_empty()
+        assert s.tabs[s.active].buf.text == "x teh item\n"
+
+        send(mut s, .AssistClose)
+        send(mut s, .Open { path: "P.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        pick(mut s, "hidden words")
+        send(mut s, .InlineOpen)
+        assert s.assist.card is .None && s.chat.once_request().is_empty()
+    }
+}
