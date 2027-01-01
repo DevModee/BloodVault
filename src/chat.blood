@@ -384,11 +384,11 @@ pub fn Panel.finish_models(mut p: Panel, code: i32, raw: str) {
 }
 
 /// Starts an Ask question when a provider and model are chosen. No network call is made here.
-pub fn Panel.submit_ai(mut p: Panel, provider: Option<vault.ai.Provider>, model: str, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) {
+pub fn Panel.submit_ai(mut p: Panel, provider: Option<vault.ai.Provider>, model: str, ix: vault.index.Index, vault_ai: vault.settings.VaultAi, move open: Vec<vault.workspace.Unsaved> = []) {
     if !p.open || p.busy() || p.ask.draft.trim().is_empty() { return }
     if provider is .None { p.ask.error = "Choose a provider in AI settings."; return }
     if model.trim().is_empty() { p.ask.error = "Choose a model in AI settings."; return }
-    if !p.ask.submit(ix, vault_ai) { return }
+    if !p.ask.submit(ix, vault_ai, p.mode == .Agent, move open) { return }
     p.ai_provider = provider
     p.ai_model = model.clone()
     p.ai_read = vault_ai.read
@@ -433,6 +433,12 @@ priv fn Panel.begin_ai(mut p: Panel, ix: vault.index.Index, vault_ai: vault.sett
         key_text = found ?? ""
     }
     let body = p.ask.request(p.ai_model.clone(), provider.limit_field())
+    if body.len() > vault.agent.MAX_BODY_BYTES && p.ask.work.changes() > 0 {
+        p.ask.stopped("Stopped at the limit of 256 KiB.")
+        let _ = p.ask.finish_answer(ix, vault_ai)
+        p.ai_done()
+        return
+    }
     if body.len() > vault.agent.MAX_BODY_BYTES {
         p.fail_ai("Conversation over 256 KiB. Start a new chat.")
         return
@@ -449,6 +455,18 @@ priv fn Panel.begin_ai(mut p: Panel, ix: vault.index.Index, vault_ai: vault.sett
     p.ask.begin_response()
     let code = vault.ai.Transport.start(provider.dest(), port, vault.ai.IDLE_MS, std.bytes.of_str(key_text).view_of(), std.bytes.of_str(body).view_of())
     if code != 0 { p.finish_ai(code, ix, vault_ai) }
+}
+
+/// Response bytes of a question or an agent run, as they arrive.
+pub fn Panel.feed_ai(mut p: Panel, bytes: [u8]) {
+    if !p.ai_waiting { return }
+    p.ai_queued = false
+    let before = p.ai_stream.text.len()
+    p.ai_stream.feed(bytes)
+    if p.ai_stream.text.len() != before {
+        p.ai_got_text = true
+        p.ask.show_stream(p.ai_stream.text.clone())
+    }
 }
 
 /// Handles a finished HTTP response or error, including one retry before any text arrived.
@@ -468,7 +486,10 @@ pub fn Panel.finish_ai(mut p: Panel, code: i32, ix: vault.index.Index, vault_ai:
         p.ask.add_usage(p.ai_stream.usage)
         let text = p.ai_stream.text.clone()
         let calls = p.ai_stream.tool_calls()
-        let message = vault.ai.error_text(code, provider)
+        // A local model without tool support refuses the request with 400.
+        let message = if code == 400 && provider is .Ollama && !p.ask.tools().is_empty() {
+            "This Ollama model does not support tools, so Agent and vault search need another one. Attachments and inline edits still work."
+        } else { vault.ai.error_text(code, provider) }
         if !text.is_empty() && calls.is_empty() {
             p.ask.show_stream(text)
             if p.ask.finish_answer(ix, vault_ai) {
@@ -520,15 +541,10 @@ pub fn Panel.poll_ai(mut p: Panel, ix: vault.index.Index, vault_ai: vault.settin
     let buf = std.bytes.Bytes.zeroed(65536)
     let out: [u8] = buf.slice_mut(0u64, 65536u64)
     let n = vault.ai.Transport.read(mut out, p.ai_offset)
-    let before = p.ai_stream.text.len()
     let bytes = buf.into_vec()
     if n > 0 {
         p.ai_offset += n
-        p.ai_stream.feed(bytes[0..n])
-    }
-    if p.ai_stream.text.len() != before {
-        p.ai_got_text = true
-        p.ask.show_stream(p.ai_stream.text.clone())
+        p.feed_ai(bytes[0..n])
     }
     if code == 0 && n > 0 { return true }
     if code == 0 { return false }

@@ -1142,7 +1142,13 @@ pub fn State.chat_head(s: State) -> f32 {
 }
 
 /// Height of the conversation, between the header and the attachment and compose rows.
-pub fn State.chat_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 124.0 - s.chat_head()) }
+pub fn State.chat_h(s: State) -> f32 {
+    let banner: f32 = if s.pending_banner() { 34.0 } else { 0.0 }
+    std.num.max(80.0, s.h - s.foot_h() - 124.0 - banner - s.chat_head())
+}
+
+/// The panel offers the review while changes wait and it is not on screen.
+pub fn State.pending_banner(s: State) -> bool { s.chat.mode != .Chat && !s.chat.settings && !s.review.shown && s.review.pending() > 0 }
 
 /// Height of the diff, under the tabs and the review buttons.
 pub fn State.review_h(s: State) -> f32 { std.num.max(s.h - TABS_H - BAR_H - s.foot_h(), 60.0) }
@@ -1277,10 +1283,35 @@ priv fn State.run_inline(mut s: State, action: vault.assist.Action) {
     ], vault.assist.output_limit(s.assist.old.len()))
 }
 
-/// Takes the reply of a one-off request, if one arrived.
+/// Sends an Ask question or an agent request.
+priv fn State.send_question(mut s: State) {
+    let provider = s.ai.provider
+    let model = if provider is .Some(p) { s.ai.model(p) } else { "" }
+    let open: Vec<vault.workspace.Unsaved> = []
+    if s.chat.mode == .Agent {
+        // A new run starts from the notes as they are, which would drop what is still waiting.
+        if s.review.pending() > 0 { s.chat.ask.error = "Review or reject the pending changes first."; return }
+        for tab in s.tabs {
+            if tab.dirty && tab.canvas is .None { open.push(vault.workspace.Unsaved { path: tab.path.clone(), text: tab.buf.text.clone() }) }
+        }
+    }
+    s.chat.submit_ai(provider, model, s.ix, s.ai_vault, move open)
+}
+
+/// Hands what a finished agent run proposed to the review.
+priv fn State.take_proposals(mut s: State) -> bool {
+    let items = s.chat.ask.take_proposals()
+    if items.is_empty() { return false }
+    s.palette = .None
+    s.review.propose(move items, .Agent, s.chat.ask.asked.clone())
+    true
+}
+
+/// Takes finished AI work: the reply of a one-off request or the changes of an agent run.
 pub fn State.take_assist(mut s: State) -> bool {
-    let reply = match s.chat.take_reply() { .Some(r) => r, .None => return false }
-    if !s.assist.busy { return false }
+    let moved = s.take_proposals()
+    let reply = match s.chat.take_reply() { .Some(r) => r, .None => return moved }
+    if !s.assist.busy { return moved }
     s.assist.busy = false
     if reply.code == 0 { s.assist.error = reply.text.clone(); return true }
     if reply.code != 200 { s.assist.error = vault.ai.error_text(reply.code, reply.provider); return true }
@@ -1858,11 +1889,7 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             cmds.focus(chat_id())
         }
         .ChatDetach => { s.chat.attach("", ""); cmds.focus(chat_id()) }
-        .ChatSend => if s.chat.mode == .Ask {
-            let provider = s.ai.provider
-            let model = if provider is .Some(p) { s.ai.model(p) } else { "" }
-            s.chat.submit_ai(provider, model, s.ix, s.ai_vault)
-        } else { s.chat.submit() }
+        .ChatSend => if s.chat.mode == .Chat { s.chat.submit() } else { s.send_question() }
         .ChatStop => { s.chat.stop(); cmds.focus(chat_id()) }
         .ChatNew => { s.chat.clear(); cmds.focus(chat_id()) }
         .ChatCopy(at) => if at < s.chat.active.history.len() && at % 2 == 1 {

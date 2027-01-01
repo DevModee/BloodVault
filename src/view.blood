@@ -1862,6 +1862,12 @@ priv fn chat(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             track(th, mut v, "scroll", .Chat, scroll_y, total, h)
         }
         wheel(mut v, .Chat)
+        if s.pending_banner() {
+            v.row("pending", ui.Box { w: .Fill, h: fixed(34.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                let n = s.review.pending()
+                choice(th, mut v, "open-review", "Review ${n} proposed ${if n == 1 { "change" } else { "changes" }}", w - 24.0, 28.0, true, .ReviewOpen)
+            }
+        }
         v.row("context", ui.Box { w: .Fill, h: fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 4.0 }) { mut v =>
             fill(mut v, 0.0, 0.0, w, 1.0, rgb(th.line))
             if !label.is_empty() {
