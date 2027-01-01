@@ -133,6 +133,7 @@ pub fn Session.submit(mut s: Session, ix: vault.index.Index, vault_ai: vault.set
         let blocked = vault.settings.ai_false(text)
             || (existing.is_empty() && vault.settings.ai_false(label))
             || (!existing.is_empty() && vault.settings.excluded(existing, text, vault_ai.excluded))
+            || (note_for(ix, existing) is .Some(id) && vault.settings.ai_false(ix.notes[id.to_u64()].text))
             || (existing.is_empty() && path.contains("/") && vault.settings.dot_folder(path))
         if blocked { s.error = "This note is excluded from AI."; return false }
     }
@@ -324,7 +325,10 @@ pub fn clean_answer(answer: str, ix: vault.index.Index, vault_ai: vault.settings
 
 /// Sends one tool result back to the model and returns its text.
 pub fn Session.run_tool(mut s: Session, call: vault.ai.ToolCall, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) -> str {
-    let result = if call.name == "search_notes" {
+    // The service may ask for a tool that was never offered.
+    let result = if !s.read_vault {
+        "error: vault access is off"
+    } else if call.name == "search_notes" {
         let query = arg(call.arguments, "query") ?? ""
         if query.trim().is_empty() {
             "error: missing query"

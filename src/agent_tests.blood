@@ -121,6 +121,26 @@ test "attachments excluded from AI are refused before any request" {
     assert dot2.error == "This note is excluded from AI."
 }
 
+test "a selection from a note marked ai: false is refused" {
+    let ix = sample()
+    let s = vault.agent.Session.new()
+    s.set_draft("About this")
+    s.attach("Selection from Private.md", "secret garden")
+    assert !s.submit(ix, vault.settings.VaultAi { read: true })
+    assert s.error == "This note is excluded from AI." && s.turns.is_empty() && s.sent.is_empty()
+}
+
+test "tools answer nothing while vault access is off" {
+    let ix = sample()
+    let off = vault.settings.VaultAi {}
+    let s = vault.agent.Session.new()
+    s.set_draft("What grows?")
+    assert s.submit(ix, off)
+    assert s.run_tool(call("a", "search_notes", "{\"query\":\"garden\"}"), ix, off) == "error: vault access is off"
+    assert s.run_tool(call("b", "read_note", "{\"path\":\"Garden.md\"}"), ix, off) == "error: vault access is off"
+    assert s.sent.is_empty() && s.read.is_empty()
+}
+
 test "tools search and read only allowed notes and validate paths" {
     let ix = sample()
     let ex: Vec<str> = ["Archive"]
