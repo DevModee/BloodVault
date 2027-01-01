@@ -60,6 +60,24 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x800x24" sh -c \
             'dist/bloodvault "$RUNNER_TEMP/Notes" > app.log 2>&1 & pid=$!; sleep 15; import -window root shot-linux.png; kill $pid; true'
           cat app.log
+      - name: Pack an AppImage and open its window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          licenses="$RUNNER_TEMP/licenses"
+          mkdir -p "$licenses"
+          cp LICENSE "$licenses/BloodVault.txt"
+          cp vendor/quickjs/LICENSE "$licenses/QuickJS-ng.txt"
+          raw() { gh api -H "Accept: application/vnd.github.raw" "repos/$1/contents/$2"; }
+          raw anomalyco/blood "LICENSE?ref=v0.0.27" > "$licenses/Blood.txt"
+          raw anomalyco/blood "THIRD-PARTY-NOTICES.md?ref=v0.0.27" > "$licenses/Blood-third-party.md"
+          raw anomalyco/blood "UNICODE-LICENSE.txt?ref=v0.0.27" > "$licenses/Unicode.txt"
+          raw gfx-rs/wgpu-native "LICENSE.MIT?ref=v29.0.1.1" > "$licenses/wgpu-native.txt"
+          bash tools/build-appimage.sh "$licenses" dist/BloodVault-x86_64.AppImage
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            dist/BloodVault-x86_64.AppImage --appimage-extract-and-run "$RUNNER_TEMP/Notes" &
+            timeout 30s xdotool search --sync --onlyvisible --name "Notes.*BloodVault"; code=$?
+            sleep 5; import -window root shot-appimage.png; kill %1; exit $code'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
@@ -67,6 +85,8 @@ jobs:
           path: |
             dist/bloodvault
             dist/libwgpu_native.so
+            dist/BloodVault-x86_64.AppImage
+            shot-appimage.png
             shot-linux.png
 
   macos:
