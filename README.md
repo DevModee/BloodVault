@@ -34,7 +34,7 @@ BloodVault reads every note in a folder into memory when it opens. Search, backl
 - Find and replace in the open note, one match or all of them.
 - Runs the [Obsidian plugins](#obsidian-plugins) whose commands edit the open note.
 - `Ctrl+P` lists every command of the app with its key.
-- Dark and light theme.
+- Dark and light theme. **Settings** (`Ctrl+,` or the gear in the sidebar) has the theme, the folder, the AI, the scripts and the plugins.
 - Tabs, back and forward history, a closed tab can be reopened, and a tag list that filters the sidebar.
 - The tabs you left open in a vault are open when you come back to it, each at the line where you were reading.
 - Renaming a note rewrites the links that point to it. Give the new name with folders to move it. A link to a note that does not exist creates it.
@@ -234,6 +234,7 @@ Attachments are limited to 32 KiB each. A chat holds up to 40 replies and each r
 | `Ctrl+A` | Select all |
 | `Ctrl+X`, `Ctrl+C`, `Ctrl+V` | Cut, copy, paste |
 | `Ctrl+\` | Show or hide the sidebar |
+| `Ctrl+,` | Settings |
 | `Ctrl+R`, `F5` | Read the folder again |
 | `Ctrl+Shift+O` | Open another folder |
 
@@ -243,7 +244,7 @@ Attachments are limited to 32 KiB each. A chat holds up to 40 replies and each r
 
 On 64-bit Windows, download `bloodvault.exe` from the [latest release](https://github.com/DevModee/BloodVault/releases/latest) to run it directly, or use the [installer](#windows-installation-and-automatic-updates) for a Start menu shortcut. Both update automatically by default. The file is unsigned, so SmartScreen may warn the first time. Its SHA-256 is in the release.
 
-The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. On Linux the folder picker needs `xdg-desktop-portal` with a file chooser backend, and web links need `xdg-open`. Without a portal, give the folder on the command line.
+The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. Linux also has an AppImage: make it executable and run it. It uses the graphics, font and network libraries of your system. On Linux the folder picker needs `xdg-desktop-portal` with a file chooser backend, and web links need `xdg-open`. Without a portal, give the folder on the command line.
 
 ### Portable Windows updates
 
@@ -344,6 +345,7 @@ Only `http` and `https` links open, in your browser. `javascript:`, `file:` and 
 - Changes made by other programs are read when the window gets the focus back, or with `F5`. Saving checks the file on disk every time.
 - Reading a large folder again and opening very large pictures happen on the window's thread, so it can pause for a moment.
 - The graph draws up to a few thousand links one by one. In a larger vault it draws a sample of them, and all the links of the point under the pointer.
+- Right-to-left text, such as Arabic and Hebrew, is drawn in the wrong order. This needs a change in the Blood UI library ([Windows](https://github.com/anomalyco/blood/issues/2076), [Linux](https://github.com/anomalyco/blood/issues/2487)).
 - Windows x64 is the build in daily use. The Linux and macOS builds are experimental.
 - Blood itself is before 1.0 and calls its Windows UI experimental.
 
