@@ -1,0 +1,254 @@
+/// The agent's copy of the notes it changes. Pure: the index is read and nothing is written. What
+/// it holds becomes proposals for review.
+namespace vault.workspace
+
+/// Notes one run may change.
+pub const MAX_CHANGED: u64 = 10
+const MAX_LISTED: u64 = 200
+const MAX_CONTENT_BYTES: u64 = 262144
+
+/// A note as the agent sees it after its own changes.
+pub struct Draft {
+    /// Where the note is on disk, or where a new note would go.
+    pub path: str = ""
+    /// Where it moves to, empty when it stays.
+    pub to: str = ""
+    pub base: str = ""
+    pub text: str = ""
+    pub created: bool = false
+}
+
+/// The editor text of a note with unsaved changes, which is what the agent starts from.
+pub struct Unsaved {
+    pub path: str = ""
+    pub text: str = ""
+}
+
+pub struct Workspace {
+    pub drafts: Vec<Draft> = []
+    pub open: Vec<Unsaved> = []
+    /// A change was refused because ten notes already have one.
+    pub full: bool = false
+}
+
+/// What goes back to the model and what left the computer with it.
+pub struct Outcome {
+    pub text: str = ""
+    pub sent: Vec<str> = []
+    pub read: Vec<str> = []
+}
+
+pub const TOOLS: str = "[{\"type\":\"function\",\"function\":{\"name\":\"list_notes\",\"description\":\"List note paths, optionally inside one folder.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"folder\":{\"type\":\"string\"}}}}},{\"type\":\"function\",\"function\":{\"name\":\"search_notes\",\"description\":\"Search notes by text. Returns paths.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"read_note\",\"description\":\"Read one note, with your proposed changes.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"create_note\",\"description\":\"Propose a new note.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"replace_text\",\"description\":\"Propose replacing text in a note. old_text must occur exactly once.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}}},{\"type\":\"function\",\"function\":{\"name\":\"move_note\",\"description\":\"Propose moving or renaming a note. Links to it are updated.\",\"parameters\":{\"type\":\"object\",\"properties\":{\"from\":{\"type\":\"string\"},\"to\":{\"type\":\"string\"}},\"required\":[\"from\",\"to\"]}}}]"
+
+priv fn arg(args: str, field: str) -> Option<str> {
+    let c = std.json.Cursor.new(args)
+    let got: Option<str> = try { c.opt_str(field)? } catch { std.json.Bad { .. } => .None }
+    got
+}
+
+priv fn failed(why: str) -> Outcome { Outcome { text: "error: $why" } }
+
+priv fn Draft.name(d: Draft) -> str { if d.to.is_empty() { d.path.clone() } else { d.to.clone() } }
+
+priv fn Draft.changed(d: Draft) -> bool { d.created || !d.to.is_empty() || d.text != d.base }
+
+/// Number of notes with a proposed change.
+pub fn Workspace.changes(w: Workspace) -> u64 {
+    let n: u64 = 0
+    for d in w.drafts { if d.changed() { n += 1 } }
+    n
+}
+
+priv fn Workspace.at(w: Workspace, path: str) -> Option<u64> {
+    let key = vault.scan.name_key(path)
+    for i in 0..w.drafts.len() { if vault.scan.name_key(w.drafts[i].name()) == key { return .Some(i) } }
+    .None
+}
+
+priv fn Workspace.moved_from(w: Workspace, path: str) -> bool {
+    let key = vault.scan.name_key(path)
+    for d in w.drafts { if !d.to.is_empty() && vault.scan.name_key(d.path) == key { return true } }
+    false
+}
+
+/// A name in use now or before a pending move. Writing there would fail or overwrite.
+priv fn Workspace.taken(w: Workspace, ix: vault.index.Index, path: str) -> bool {
+    let key = vault.scan.name_key(path)
+    for d in w.drafts { if vault.scan.name_key(d.path) == key || vault.scan.name_key(d.name()) == key { return true } }
+    ix.find_path(path) is .Some(_)
+}
+
+priv fn Workspace.text_of(w: Workspace, path: str, stored: str) -> str {
+    for o in w.open { if o.path == path { return o.text.clone() } }
+    stored.clone()
+}
+
+/// The draft of the note the model named, starting one if needed. Excluded notes are refused.
+priv fn Workspace.locate(mut w: Workspace, ix: vault.index.Index, raw: str, folders: Vec<str>) -> std.Result<u64, str> {
+    let path = vault.changes.note_path(raw) ?? return .Err("invalid path")
+    if w.at(path) is .Some(i) { return .Ok(i) }
+    if w.moved_from(path) { return .Err("note not found, it was moved") }
+    let id = match ix.find_path(path) { .Some(x) => x.to_u64(), .None => return .Err("note not found") }
+    let note = ix.notes[id]
+    // The index keeps the line endings of the file. Changes are written against `\n` text.
+    let base = vault.changes.normal(w.text_of(note.path, note.text))
+    if vault.settings.excluded(note.path, note.text, folders) || vault.settings.excluded(note.path, base, folders) { return .Err("note is excluded") }
+    w.drafts.push(Draft { path: note.path.clone(), base: base.clone(), text: base.clone() })
+    .Ok(w.drafts.len() - 1)
+}
+
+/// True when draft `i` may take a change. Notes that already have one always may.
+priv fn Workspace.room(mut w: Workspace, i: Option<u64>) -> bool {
+    if i is .Some(k) && w.drafts[k].changed() { return true }
+    if w.changes() < MAX_CHANGED { return true }
+    w.full = true
+    false
+}
+
+priv fn Workspace.list(w: Workspace, ix: vault.index.Index, folder: str, folders: Vec<str>) -> Outcome {
+    let prefix = std.text.replace_ascii_byte(folder.trim(), '\\', '/')
+    while prefix.ends_with("/") { prefix = prefix[0..prefix.len() - 1].clone() }
+    let names: Vec<str> = []
+    for i in 0..ix.len() {
+        let note = ix.notes[i]
+        if vault.settings.excluded(note.path, w.text_of(note.path, note.text), folders) { continue }
+        let name = note.path.clone()
+        for d in w.drafts { if !d.created && d.path == note.path { name = d.name() } }
+        names.push(name)
+    }
+    for d in w.drafts { if d.created { names.push(d.name()) } }
+    let shown: Vec<str> = []
+    names.sort_by { a, b => a.cmp(b) }
+    let more: u64 = 0
+    for name in names {
+        if !prefix.is_empty() && !name.starts_with("$prefix/") { continue }
+        if shown.len() < MAX_LISTED { shown.push(std.json.encode(name)) } else { more += 1 }
+    }
+    let count = shown.len()
+    Outcome {
+        text: "{\"notes\":[${std.text.join(shown, ",")}],\"not_listed\":$more}",
+        sent: if count == 0 { [] } else { ["names of $count ${if count == 1 { "note" } else { "notes" }}"] },
+    }
+}
+
+priv fn Workspace.search(w: Workspace, ix: vault.index.Index, query: str, folders: Vec<str>) -> Outcome {
+    let found: Vec<str> = []
+    for hit in vault.search.relevant(ix, query, folders, vault.agent.SEARCH_LIMIT) {
+        let note = ix.notes[hit.note.to_u64()]
+        if vault.settings.excluded(note.path, w.text_of(note.path, note.text), folders) { continue }
+        let name = note.path.clone()
+        for d in w.drafts { if !d.created && d.path == note.path { name = d.name() } }
+        found.push(name)
+    }
+    // Text the agent added is not in the index yet.
+    for d in w.drafts {
+        if !d.changed() || found.contains(d.name()) { continue }
+        let text = std.text.lower(d.text)
+        for word in std.text.lower(query).split(" ") {
+            if word.len() >= 3 && text.contains(word) { found.push(d.name()); break }
+        }
+    }
+    let encoded: Vec<str> = []
+    for name in found { encoded.push(std.json.encode(name)) }
+    Outcome { text: "[${std.text.join(encoded, ",")}]", sent: move found }
+}
+
+priv fn Workspace.read(mut w: Workspace, ix: vault.index.Index, raw: str, folders: Vec<str>) -> Outcome {
+    let i = match w.locate(ix, raw, folders) { .Ok(i) => i, .Err(why) => return failed(why) }
+    let name = w.drafts[i].name()
+    let text = w.drafts[i].text.clone()
+    if text.len() > vault.agent.MAX_READ_BYTES {
+        let cut = std.text.floor_char_boundary(text, vault.agent.MAX_READ_BYTES)
+        text = "${text[0..cut]}\n[truncated]"
+    }
+    Outcome { text: "<note path=\"$name\">\n$text\n</note>", sent: [name.clone()], read: [name] }
+}
+
+priv fn Workspace.create(mut w: Workspace, ix: vault.index.Index, raw: str, content: str, folders: Vec<str>) -> Outcome {
+    let path = vault.changes.note_path(raw) ?? return failed("invalid path")
+    if vault.settings.excluded(path, "", folders) { return failed("that folder is excluded") }
+    if w.taken(ix, path) { return failed("a note with that name already exists") }
+    let text = vault.changes.normal(content)
+    if text.trim().is_empty() { return failed("content is empty") }
+    if text.len() > MAX_CONTENT_BYTES { return failed("content is too long") }
+    if !w.room(.None) { return failed("10 notes already have changes. Stop and let the user review") }
+    w.drafts.push(Draft { path: path.clone(), text, created: true })
+    Outcome { text: "ok: proposed the new note $path" }
+}
+
+/// Where `old` appears in `text`: its first position and whether there is a second one.
+priv fn occurrences(text: str, old: str) -> (Option<u64>, bool) {
+    if !text.contains(old) { return (.None, false) }
+    let first = text.find(old) ?? 0
+    let next = first + 1
+    while next < text.len() && !text.is_char_boundary(next) { next += 1 }
+    (.Some(first), text[next..text.len()].contains(old))
+}
+
+priv fn Workspace.replace(mut w: Workspace, ix: vault.index.Index, raw: str, old: str, new: str, folders: Vec<str>) -> Outcome {
+    let i = match w.locate(ix, raw, folders) { .Ok(i) => i, .Err(why) => return failed(why) }
+    let old = vault.changes.normal(old)
+    let new = vault.changes.normal(new)
+    if old.is_empty() { return failed("old_text is empty") }
+    if old == new { return failed("new_text is the same as old_text") }
+    let text = w.drafts[i].text.clone()
+    let (first, again) = occurrences(text, old)
+    let at = match first { .Some(at) => at, .None => return failed("old_text was not found. Read the note again") }
+    if again { return failed("old_text appears more than once. Include more of the surrounding text") }
+    if text.len() + new.len() > MAX_CONTENT_BYTES + old.len() { return failed("the note would be too long") }
+    if !w.room(.Some(i)) { return failed("10 notes already have changes. Stop and let the user review") }
+    w.drafts[i].text = "${text[0..at]}$new${text[at + old.len()..text.len()]}"
+    Outcome { text: "ok: proposed the change to ${w.drafts[i].name()}" }
+}
+
+priv fn Workspace.move_to(mut w: Workspace, ix: vault.index.Index, from: str, to: str, folders: Vec<str>) -> Outcome {
+    let i = match w.locate(ix, from, folders) { .Ok(i) => i, .Err(why) => return failed(why) }
+    let dest = vault.changes.note_path(to) ?? return failed("invalid destination")
+    if vault.settings.excluded(dest, "", folders) { return failed("that folder is excluded") }
+    let now = w.drafts[i].name()
+    if vault.scan.name_key(dest) == vault.scan.name_key(now) { return failed("that is where the note already is") }
+    // Going back to where it was on disk takes the move back.
+    let back = !w.drafts[i].created && dest == w.drafts[i].path
+    if !back && w.taken(ix, dest) { return failed("a note with that name already exists") }
+    if !w.room(.Some(i)) { return failed("10 notes already have changes. Stop and let the user review") }
+    if w.drafts[i].created { w.drafts[i].path = dest.clone() }
+    else { w.drafts[i].to = if back { "" } else { dest.clone() } }
+    Outcome { text: "ok: proposed moving $now to $dest. Links are updated when the user accepts" }
+}
+
+/// Runs one tool call against the copy.
+pub fn Workspace.run(mut w: Workspace, name: str, args: str, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) -> Outcome {
+    if !vault_ai.read { return failed("vault access is off") }
+    let folders = vault_ai.excluded
+    if name == "list_notes" { return w.list(ix, arg(args, "folder") ?? "", folders) }
+    if name == "search_notes" {
+        let query = arg(args, "query") ?? ""
+        if query.trim().is_empty() { return failed("missing query") }
+        return w.search(ix, query, folders)
+    }
+    if name == "read_note" { return w.read(ix, arg(args, "path") ?? "", folders) }
+    if name == "create_note" {
+        let content = arg(args, "content") ?? return failed("missing content")
+        return w.create(ix, arg(args, "path") ?? "", content, folders)
+    }
+    if name == "replace_text" {
+        let old = arg(args, "old_text") ?? return failed("missing old_text")
+        let new = arg(args, "new_text") ?? return failed("missing new_text")
+        return w.replace(ix, arg(args, "path") ?? "", old, new, folders)
+    }
+    if name == "move_note" { return w.move_to(ix, arg(args, "from") ?? "", arg(args, "to") ?? "", folders) }
+    failed("unknown tool")
+}
+
+/// The proposals the copy holds, in the order the notes were first touched.
+pub fn Workspace.items(w: Workspace) -> Vec<vault.changes.Item> {
+    let out: Vec<vault.changes.Item> = []
+    for d in w.drafts {
+        if !d.changed() { continue }
+        if d.created { out.push(vault.changes.Item.create(d.path, d.text)); continue }
+        let item = vault.changes.Item.edit(d.path, d.base, d.text)
+        item.to = d.to.clone()
+        out.push(move item)
+    }
+    out
+}
