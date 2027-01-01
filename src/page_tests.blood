@@ -320,3 +320,65 @@ test "a table cell that ends in code stays on one row when it fits" {
     let last = p.lines[p.lines.len() - 1]
     assert last.segs[0].y - last.segs[2].y < 4.0 && last.segs[2].y - last.segs[0].y < 4.0
 }
+
+priv fn answer(text: str, width: f32) -> Vec<vault.page.ReplyRow> {
+    provide { vault.page.Metrics.Grid } {
+        let fonts = vault.page.Fonts.new()
+        vault.page.reply(text, width, 22.0, mut fonts)
+    }
+}
+
+/// The text of each row, left to right, with runs apart.
+priv fn texts(rows: Vec<vault.page.ReplyRow>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows {
+        let line = ""
+        let x: f32 = -1.0
+        loop {
+            let next = r.segs.len()
+            for k in 0..r.segs.len() {
+                if r.segs[k].x > x && (next == r.segs.len() || r.segs[k].x < r.segs[next].x) { next = k }
+            }
+            if next == r.segs.len() { break }
+            if !line.is_empty() { line.push("/") }
+            line.push(r.segs[next].text)
+            x = r.segs[next].x
+        }
+        out.push(move line)
+    }
+    out
+}
+
+test "a reply shows its formatting instead of the marks" {
+    let rows = answer("You have **two** notes:\n\n- *Garden* and `plan`\n- [ ] water\n  1. soon\n\n## Next\nDone ~~now~~", 600.0)
+    assert texts(rows) == ["You have/two/notes:", "", "\u{2022}/Garden/and/plan", "[ ]/water", "1./soon", "", "Next", "Done/now"]
+    assert rows[0].segs[1].look.face == vault.page.SEMIBOLD
+    assert rows[2].segs[0].look.face == vault.page.ITALIC
+    assert rows[2].segs[2].look.chip
+    assert rows[7].segs[1].look.strike
+    // A nested item sits further in than the one that holds it.
+    assert rows[4].segs[0].x > rows[3].segs[0].x
+}
+
+test "a reply never runs or hides what it holds" {
+    let rows = answer("```dataviewjs\ndv.list([1])\n```\n\n```dataview\nLIST\n```\n\n<b>hi</b> [site](https://a.example/x) ![[Plan]] #tag\n\n<script>\nx()\n</script>", 900.0)
+    let all = texts(rows)
+    assert all.contains("dv.list([1])") && all.contains("LIST") && all.contains("x()")
+    assert rows[0].code && !rows[1].code
+    let whole = ""
+    for t in all { whole.push(t); whole.push(" ") }
+    for part in ["<b>", "site", "(https://a.example/x)", "Plan", "#tag", "<script>"] { assert whole.contains(part) }
+    for r in rows { for g in r.segs { assert g.look.link == vault.page.NO_LINK && g.look.ink != .Link } }
+}
+
+test "a reply cut anywhere keeps its words and stays in its column" {
+    let text = "Hello **bold text** and `code`\n\n> quoted *words*\n\n| a | b |\n|---|---|\n| one | two |\n\n```\nlet averyveryverylongname = 1\n```\n1. first\n2. [link](https://a.example)\n"
+    for n in 0..text.len() + 1 {
+        for r in answer(text[0..n].clone(), 160.0) {
+            for g in r.segs { assert g.x >= 0.0 && g.x + g.w <= 160.5 && g.y >= 0.0 && g.y + g.look.size * 1.4 <= 23.0 }
+        }
+    }
+    let whole = ""
+    for t in texts(answer(text, 160.0)) { whole.push(t); whole.push("/") }
+    for part in ["bold text", "code", "quoted", "one", "two", "first", "https://a."] { assert whole.contains(part) }
+}

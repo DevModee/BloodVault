@@ -1006,6 +1006,225 @@ priv fn paragraph(data: [u8], base: Look, move lead: Vec<Piece>, inner: Vec<str>
     (std.mem.replace(mut s.pieces, []), move wanted)
 }
 
+/// One row of a reply in the assistant panel. Every row has the same height.
+pub struct ReplyRow {
+    pub segs: Vec<Seg> = []
+    /// Part of a code block, drawn on its own background.
+    pub code: bool = false
+}
+
+priv const REPLY_PT: f32 = 14.0
+
+priv struct Reply {
+    rows: Vec<ReplyRow> = []
+    left: f32 = 0.0
+    lefts: Vec<f32> = []
+    quotes: u64 = 0
+    /// The bullet or number waiting for its text.
+    mark: str = ""
+    /// The last row is a heading, which stays next to what follows.
+    head: bool = false
+}
+
+/// Leaves a blank row before the next block, except at the top and inside a list item.
+priv fn Reply.gap(mut r: Reply) {
+    if std.mem.replace(mut r.head, false) { return }
+    if r.rows.is_empty() || !r.mark.is_empty() || !r.lefts.is_empty() { return }
+    if r.rows[r.rows.len() - 1].segs.is_empty() { return }
+    r.rows.push(ReplyRow {})
+}
+
+priv fn Reply.look(r: Reply) -> Look { Look { size: REPLY_PT, ink: if r.quotes > 0 { .Muted } else { .Body } } }
+
+/// Adds the waiting bullet or number to a row, left of its text.
+priv fn Reply.marked(mut r: Reply, mut segs: Vec<Seg>) needs { Metrics } {
+    if r.mark.is_empty() { return }
+    let text = std.mem.replace(mut r.mark, "")
+    let w = Metrics.width(text, BODY, REPLY_PT)
+    let x = std.num.max(r.left - w - 6.0, 0.0)
+    segs.push(Seg { x, y: 0.0, w, text, look: Look { size: REPLY_PT, ink: .Muted }, at: 0, xs: [] })
+}
+
+/// Shows a bullet that got no text of its own.
+priv fn Reply.bare(mut r: Reply, h: f32) needs { Metrics } {
+    if r.mark.is_empty() { return }
+    let segs: Vec<Seg> = []
+    r.marked(mut segs)
+    seat(mut segs, h, REPLY_PT)
+    r.rows.push(ReplyRow { segs: move segs })
+}
+
+priv fn Reply.text(mut r: Reply, pieces: Vec<Piece>, width: f32, h: f32, mut fonts: Fonts) needs { Metrics } {
+    let rows = wrap(pieces, std.num.max(width - r.left, 40.0), mut fonts)
+    for i in 0..rows.len() {
+        let segs = std.mem.replace(mut rows[i], [])
+        for k in 0..segs.len() {
+            segs[k].x += r.left
+            // Nothing in a reply can be clicked, so nothing looks like a link.
+            segs[k].look.link = NO_LINK
+            match segs[k].look.ink {
+                .Link => segs[k].look.ink = .Strong
+                .Missing => segs[k].look.ink = .Strong
+                .Tag => segs[k].look.ink = .Strong
+                _ => {}
+            }
+        }
+        r.marked(mut segs)
+        seat(mut segs, h, REPLY_PT)
+        r.rows.push(ReplyRow { segs: move segs })
+    }
+}
+
+/// Code and raw HTML: shown as written and never run, whatever its language is.
+priv fn Reply.code(mut r: Reply, text: str, width: f32, h: f32, mut fonts: Fonts) needs { Metrics } {
+    let look = Look { face: MONO, size: CODE_PT, ink: .Code }
+    let x = r.left + 8.0
+    let cols = std.num.max((std.num.max(width - x - 8.0, 0.0) / fonts.advance(109, MONO, CODE_PT)).to_u64(), 8)
+    let kept = std.text.trim_end_view(text).len()
+    let body: str = text[0..kept].clone().replace("\t", "    ")
+    r.bare(h)
+    for row in vault.edit.wrap(body, cols) {
+        let line: str = body[row.start..row.end].clone()
+        let segs: Vec<Seg> = []
+        if !line.is_empty() {
+            let w = Metrics.width(line, MONO, CODE_PT)
+            segs.push(Seg { x, y: 0.0, w, text: move line, look, at: 0, xs: [] })
+        }
+        seat(mut segs, h, CODE_PT)
+        r.rows.push(ReplyRow { segs: move segs, code: true })
+    }
+}
+
+/// Inline Markdown of a reply. Keeps its line breaks, and shows the address of a link when its
+/// text does not: a model chose both, so the text alone could mislead.
+priv struct Said { spans: Spans, dest: str = "", from: u64 = 0 }
+
+priv fn Said.close(mut s: Said) {
+    let shown = ""
+    for i in s.from..s.spans.pieces.len() { shown.push(s.spans.pieces[i].text) }
+    let dest = std.mem.replace(mut s.dest, "")
+    if dest.is_empty() || shown.trim() == dest { return }
+    let look = s.spans.look()
+    look.ink = .Muted
+    s.spans.add(" ($dest)", look)
+}
+
+priv fn Said.on(mut s: Said, ev: md.Inline, inner: Vec<str>, mut targets: Vec<Target>) {
+    match ev {
+        .Link { dest, title: _, safe: _ } => {
+            s.dest = std.text.from_utf8_lossy(dest)
+            s.from = s.spans.pieces.len()
+            return
+        }
+        .Image { dest, title: _, safe: _ } => {
+            s.dest = std.text.from_utf8_lossy(dest)
+            s.from = s.spans.pieces.len()
+            return
+        }
+        .EndLink => { s.close(); return }
+        .EndImage => { s.close(); return }
+        .Break(_) => { s.spans.pieces.push(Piece { text: "", look: s.spans.look(), hard: true }); return }
+        _ => {}
+    }
+    s.spans.on(ev, inner, mut targets, { _ => true })
+}
+
+priv fn said(data: [u8], cell: bool, base: Look, move lead: Vec<Piece>, inner: Vec<str>, mut inl: md.Inlines) -> Vec<Piece> {
+    let s = Said { spans: Spans { pieces: move lead, base } }
+    let targets: Vec<Target> = []
+    if cell { inl.parse_cell(data, { ev => s.on(ev, inner, mut targets) }) }
+    else { inl.parse(data, { ev => s.on(ev, inner, mut targets) }) }
+    std.mem.replace(mut s.spans.pieces, [])
+}
+
+/// Lays out what a model answered, in rows `h` tall for a column `width` points wide. It is the
+/// Markdown of notes without anything that acts: no links, queries, embeds or pictures.
+pub fn reply(text: str, width: f32, h: f32, mut fonts: Fonts) -> Vec<ReplyRow> needs { Metrics } {
+    let r = Reply {}
+    let (body, inner) = mask(text)
+    md.parse_events(body, .Gfm) { batch, mut inl =>
+        for i in 0..batch.events.len() {
+            match batch.events[i] {
+                .Quote(count) => {
+                    r.gap()
+                    r.quotes += count
+                    r.left += 14.0 * count.to_f32()
+                }
+                .EndQuote(count) => {
+                    r.quotes -= count
+                    r.left -= 14.0 * count.to_f32()
+                }
+                .Item { kind, position, task } => {
+                    r.bare(h)
+                    if position is .First(_) {
+                        r.gap()
+                        r.lefts.push(r.left)
+                        r.left += 22.0
+                    }
+                    r.mark = match kind {
+                        .Ordered(start) => "$start."
+                        .Bullet => "\u{2022}"
+                    }
+                    if task != .None { r.mark = if task == .Checked { "[x]" } else { "[ ]" } }
+                }
+                .EndItem => r.bare(h)
+                .EndList { kind: _, count } => {
+                    r.bare(h)
+                    for _ in 0..count { r.left = r.lefts.pop() catch { NotFound {} => 0.0 } }
+                }
+                .Heading { level: _, text: span } => {
+                    r.gap()
+                    let look = Look { face: SEMIBOLD, size: REPLY_PT + 1.0, ink: .Strong }
+                    r.text(said(span.slice(batch.text), false, look, [], inner, mut inl), width, h, mut fonts)
+                    r.head = true
+                }
+                .Para { text: span, parent: _ } => {
+                    r.gap()
+                    r.text(said(span.slice(batch.text), false, r.look(), [], inner, mut inl), width, h, mut fonts)
+                }
+                .Rule => r.gap()
+                .Code { info: _, text: span } => {
+                    r.gap()
+                    r.code(unmask(std.text.from_utf8_lossy(span.slice(batch.text)), inner), width, h, mut fonts)
+                }
+                .Raw(span) => {
+                    r.gap()
+                    r.code(unmask(std.text.from_utf8_lossy(span.slice(batch.text)), inner), width, h, mut fonts)
+                }
+                .Table { text: span, layout } => {
+                    r.gap()
+                    let data = span.slice(batch.text)
+                    let bar = Look { size: REPLY_PT, ink: .Muted }
+                    let bold = Look { face: SEMIBOLD, size: REPLY_PT, ink: .Strong }
+                    let head: Vec<Piece> = []
+                    for c in layout.start..layout.end {
+                        if c > layout.start { head.push(Piece { text: " | ", look: bar }) }
+                        head = said(batch.columns[c].cell.slice(data), true, bold, move head, inner, mut inl)
+                    }
+                    r.text(head, width, h, mut fonts)
+                    let at = layout.body
+                    let spans: Vec<md.Span> = []
+                    while at < data.len() {
+                        let end = std.bytes.find_byte(data, at, data.len(), '\n')
+                        let line = data[at..end]
+                        at = end + 1
+                        if line.len() == 0 { continue }
+                        spans.clear()
+                        md.split_table_row(line, mut spans)
+                        let row: Vec<Piece> = []
+                        for c in 0..spans.len() {
+                            if c > 0 { row.push(Piece { text: " | ", look: bar }) }
+                            row = said(spans[c].slice(line), true, r.look(), move row, inner, mut inl)
+                        }
+                        r.text(row, width, h, mut fonts)
+                    }
+                }
+            }
+        }
+    }
+    std.mem.replace(mut r.rows, [])
+}
+
 /// Lays `text` out for a column `width` points wide. `known` says whether a link has a note.
 pub fn build(text: str, width: f32, mut fonts: Fonts, known: |str| -> bool) -> Page needs { Metrics } {
     build_with(text, width, mut fonts, known, { _ => .None })
