@@ -1,0 +1,484 @@
+namespace vault.agent.tests
+
+priv fn sample() -> vault.index.Index {
+    vault.index.build([
+        vault.index.Note.new("Garden.md", "tomatoes and basil\nwater the jardín bed #home"),
+        vault.index.Note.new("Índice.md", "main page\npoints to garden"),
+        vault.index.Note.new("Work/Meeting notes.md", "talk about garden budget #work"),
+        vault.index.Note.new("Work/Budget.md", "numbers\n\ngarden line #work"),
+        vault.index.Note.new("Private.md", "---\nai: false\n---\nsecret garden"),
+        vault.index.Note.new(".obsidian/Secret.md", "garden hidden"),
+        vault.index.Note.new("Archive/Old.md", "garden old"),
+        vault.index.Note.new("Common.md", "garden notes"),
+        vault.index.Note.new("Rare.md", "garden heliotrope"),
+        vault.index.Note.new("Numbers.md", "numbers only"),
+    ], ["Archive"])
+}
+
+priv fn hit_paths(ix: vault.index.Index, hits: Vec<vault.search.Hit>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in hits { out.push(ix.notes[h.note.to_u64()].path.clone()) }
+    out
+}
+
+priv fn call(id: str, name: str, arguments: str) -> vault.ai.ToolCall {
+    vault.ai.ToolCall { id: id.clone(), name: name.clone(), arguments: arguments.clone() }
+}
+
+test "question search ranks rare words, folds accents and does not need every word" {
+    let ix = sample()
+    let ex: Vec<str> = ["Archive"]
+    let hits = vault.search.relevant(ix, "garden", ex, 10)
+    let paths = hit_paths(ix, hits)
+    assert paths[0] == "Garden.md"
+    assert paths.contains("Índice.md") && paths.contains("Work/Meeting notes.md")
+    assert paths.contains("Work/Budget.md") && paths.contains("Common.md") && paths.contains("Rare.md")
+    assert !paths.contains("Private.md") && !paths.contains(".obsidian/Secret.md") && !paths.contains("Archive/Old.md")
+
+    let accent = hit_paths(ix, vault.search.relevant(ix, "jardin", ex, 10))
+    assert accent.len() == 1 && accent[0] == "Garden.md"
+    assert hit_paths(ix, vault.search.relevant(ix, "JARDÍN", ex, 10)) == ["Garden.md"]
+
+    let partial = hit_paths(ix, vault.search.relevant(ix, "garden numbers", ex, 10))
+    assert partial.contains("Numbers.md") && partial.contains("Garden.md")
+    assert partial[0] == "Garden.md" || partial[0] == "Work/Budget.md"
+
+    let rare = hit_paths(ix, vault.search.relevant(ix, "garden heliotrope", ex, 10))
+    let rare_at = rare.index_of("Rare.md") ?? 99
+    let common_at = rare.index_of("Common.md") ?? 99
+    assert rare_at < common_at
+
+    let one = vault.search.relevant(ix, "garden", ex, 1)
+    assert one.len() == 1 && ix.notes[one[0].note.to_u64()].path == "Garden.md"
+    assert vault.search.relevant(ix, "  ...  ", ex, 10).is_empty()
+
+    let folder: Vec<str> = ["work", "archive"]
+    let filtered = hit_paths(ix, vault.search.relevant(ix, "garden", folder, 10))
+    assert !filtered.contains("Work/Meeting notes.md") && !filtered.contains("Archive/Old.md")
+    assert filtered.contains("Garden.md")
+
+    let budget = vault.search.relevant(ix, "garden line", ex, 10)
+    for h in budget {
+        if ix.notes[h.note.to_u64()].path == "Work/Budget.md" { assert h.in_text && h.line == 2 }
+    }
+}
+
+test "ask sends vault tools only with permission and never note text up front" {
+    let ix = sample()
+    let off = vault.settings.VaultAi {}
+    let s = vault.agent.Session.new()
+    s.set_draft("What grows?")
+    assert s.submit(ix, off)
+    // Without a model call the question is still only local; the request has no vault access.
+    let body = s.request("model-a")
+    assert body.contains("\"model\":\"model-a\"") && body.contains("\"stream\":true")
+    assert body.contains("\"max_tokens\":4096") && body.contains("\"stream_options\"")
+    assert !body.contains("\"tools\"") && !body.contains("search_notes")
+    assert body.contains("What grows?") && !body.contains("tomatoes") && !body.contains("secret")
+
+    // A second question waits while the first is open.
+    s.set_draft("Another")
+    assert !s.submit(ix, off)
+    s.show_stream("No notes.")
+    assert s.finish_answer(ix, off)
+    assert !s.busy() && s.turns.len() == 1 && s.draft.is_empty()
+
+    let on = vault.settings.VaultAi { read: true }
+    s.set_draft("Where are the notes?")
+    assert s.submit(ix, on)
+    let with_tools = s.request("model-b")
+    assert with_tools.contains("\"tools\"") && with_tools.contains("search_notes")
+    assert with_tools.contains("read_note") && with_tools.contains("\"tool_choice\":\"auto\"")
+    assert !with_tools.contains("tomatoes") && !with_tools.contains("secret") && !with_tools.contains("ai: false")
+}
+
+test "attachments excluded from AI are refused before any request" {
+    let ix = sample()
+    let off = vault.settings.VaultAi {}
+    let s = vault.agent.Session.new()
+    s.set_draft("About this")
+    s.attach("Private.md", "---\nai: false\n---\nsecret")
+    assert !s.submit(ix, off)
+    assert s.error == "This note is excluded from AI." && s.turns.is_empty() && s.draft == "About this" && !s.busy()
+
+    s.attach("Garden.md", "tomatoes")
+    assert s.submit(ix, off)
+    let body = s.request("m")
+    assert body.contains("tomatoes") && body.contains("Garden.md") && body.contains("Attached text")
+    assert s.read.contains("Garden.md") && s.sent.contains("Garden.md")
+
+    let dot = vault.agent.Session.new()
+    dot.set_draft("dot")
+    dot.attach("Selection from .hidden/Note.md", "hidden text")
+    let ex: Vec<str> = []
+    assert !dot.submit(ix, vault.settings.VaultAi { excluded: ex })
+    assert dot.error == "This note is excluded from AI."
+    let dot2 = vault.agent.Session.new()
+    dot2.set_draft("dot")
+    dot2.attach("Work/Meeting notes.md", "garden budget")
+    let ex2: Vec<str> = ["work"]
+    assert !dot2.submit(ix, vault.settings.VaultAi { excluded: ex2 })
+    assert dot2.error == "This note is excluded from AI."
+}
+
+test "tools search and read only allowed notes and validate paths" {
+    let ix = sample()
+    let ex: Vec<str> = ["Archive"]
+    let on = vault.settings.VaultAi { read: true, excluded: ex }
+    let s = vault.agent.Session.new()
+    s.set_draft("Tell me about the garden")
+    assert s.submit(ix, on)
+
+    let found = s.run_tool(call("c1", "search_notes", "{\"query\":\"garden\"}"), ix, on)
+    assert found.contains("Garden.md") && found.contains("Work/Budget.md")
+    assert !found.contains("Private.md") && !found.contains(".obsidian") && !found.contains("Archive")
+    assert s.sent.contains("Garden.md") && s.turns[0].sent.contains("Garden.md")
+    assert s.run_tool(call("c0", "search_notes", "{}"), ix, on) == "error: missing query"
+
+    let read = s.run_tool(call("c2", "read_note", "{\"path\":\"Garden.md\"}"), ix, on)
+    assert read.contains("<note path=\"Garden.md\">") && read.contains("tomatoes")
+    assert s.read.contains("Garden.md")
+
+    let lower = s.run_tool(call("c3", "read_note", "{\"path\":\"garden\"}"), ix, on)
+    assert lower.contains("<note path=\"Garden.md\">") && lower.contains("tomatoes")
+    assert s.read.contains("Garden.md")
+
+    for bad in ["../Outside.md", "/abs.md", "C:/x.md", "Work/../Garden.md", "CON.md", "CON", ".", "Notes/..", "a:b.md"] {
+        let got = s.run_tool(call("b", "read_note", "{\"path\":\"$bad\"}"), ix, on)
+        assert got == "error: invalid path"
+    }
+    assert s.run_tool(call("e1", "read_note", "{\"path\":\"Private.md\"}"), ix, on) == "error: note is excluded"
+    assert s.run_tool(call("e2", "read_note", "{\"path\":\".obsidian/Secret.md\"}"), ix, on) == "error: note is excluded"
+    assert s.run_tool(call("e3", "read_note", "{\"path\":\"Nope.md\"}"), ix, on) == "error: note not found"
+    assert s.run_tool(call("e4", "list_notes", "{}"), ix, on) == "error: unknown tool"
+
+    let lix = vault.index.build([vault.index.Note.new("Long.md", "word ".repeat(9000))], [])
+    let ls = vault.agent.Session.new()
+    ls.set_draft("long")
+    assert ls.submit(lix, on)
+    let long = ls.run_tool(call("l1", "read_note", "{\"path\":\"Long.md\"}"), lix, on)
+    assert long.contains("[truncated]") && long.len() < 33000 && ls.read.contains("Long.md")
+}
+
+test "answers cite only notes that exist, are allowed and were read" {
+    let ix = sample()
+    let on = vault.settings.VaultAi { read: true }
+    let s = vault.agent.Session.new()
+    s.set_draft("Tell me")
+    assert s.submit(ix, on)
+    let calls: Vec<vault.ai.ToolCall> = [
+        call("c1", "search_notes", "{\"query\":\"garden\"}"),
+        call("c2", "read_note", "{\"path\":\"Garden.md\"}"),
+    ]
+    assert s.take_tools("", calls, ix, on)
+    assert s.steps == 1
+    let body = s.request("m")
+    assert body.contains("\"tool_calls\"") && body.contains("\"tool_call_id\"")
+    assert body.contains("<note path=\\\"Garden.md\\\">") || body.contains("<note path=\"Garden.md\">")
+
+    s.show_stream("Garden is [[Garden.md|the garden]], [[Private.md]], [[Archive/Old.md]], [[Nope]] and [[Garden.md#home|again]].")
+    assert s.finish_answer(ix, on)
+    assert s.turns[0].answer == "Garden is the garden, Private.md, Archive/Old.md, Nope and again."
+    assert s.turns[0].refs == ["Garden.md"]
+    assert s.error.is_empty() && s.draft.is_empty()
+
+    let none = vault.agent.Session.new()
+    none.set_draft("No answer")
+    assert none.submit(ix, on)
+    none.show_stream("Nothing [[Private.md]] here.")
+    assert none.finish_answer(ix, on)
+    assert none.turns[0].refs.is_empty()
+}
+
+test "the step limit stops the loop and partial text survives a stop" {
+    let ix = sample()
+    let on = vault.settings.VaultAi { read: true }
+    let s = vault.agent.Session.new()
+    s.set_draft("Loop")
+    assert s.submit(ix, on)
+    s.limit = 1
+    let calls: Vec<vault.ai.ToolCall> = [call("c1", "search_notes", "{\"query\":\"garden\"}")]
+    assert s.take_tools("", calls.clone(), ix, on)
+    assert !s.take_tools("", calls, ix, on)
+    assert s.error == "The answer used too many steps." && s.steps == 1
+
+    let p = vault.agent.Session.new()
+    p.set_draft("Half")
+    assert p.submit(ix, on)
+    p.show_stream("Half an answer")
+    assert p.partial("Stopped waiting. The request may still run.")
+    assert p.turns[0].answer == "Half an answer" && p.turns[0].streaming == false
+    assert p.error == "Stopped waiting. The request may still run."
+    assert p.draft.is_empty() && !p.busy()
+    let empty_s = vault.agent.Session.new()
+    assert !empty_s.partial("again")
+
+    let f = vault.agent.Session.new()
+    f.set_draft("Keep me")
+    assert f.submit(ix, on)
+    f.fail("The model is busy. Try again in a moment.")
+    assert f.turns.is_empty() && f.messages.is_empty() && f.draft == "Keep me"
+    assert f.error == "The model is busy. Try again in a moment."
+}
+
+test "ask lines list refs, sent notes and tokens" {
+    let ix = sample()
+    let on = vault.settings.VaultAi { read: true }
+    let s = vault.agent.Session.new()
+    s.set_draft("What grows?")
+    assert s.submit(ix, on)
+    let read = s.run_tool(call("r1", "read_note", "{\"path\":\"Garden.md\"}"), ix, on)
+    assert read.contains("tomatoes")
+    s.show_stream("Garden has [[Garden.md]].")
+    s.add_usage(vault.ai.Usage { prompt: 12, completion: 3 })
+    assert s.finish_answer(ix, on)
+    provide { vault.page.Metrics.Grid } {
+        assert s.layout(260.0, 120.0)
+        let saw_user = false
+        let saw_assistant = false
+        let saw_ref = false
+        let saw_sent = false
+        let saw_tokens = false
+        for line in s.lines {
+            match line.kind {
+                .User => saw_user = true
+                .Assistant => saw_assistant = true
+                .Ref => if line.path == "Garden.md" { saw_ref = true }
+                .Sent => if line.text == "Sent: Garden.md" { saw_sent = true }
+                .Tokens => if line.text == "Tokens: 12 in, 3 out" { saw_tokens = true }
+                _ => {}
+            }
+        }
+        assert saw_user && saw_assistant && saw_ref && saw_sent && saw_tokens
+    }
+}
+
+priv fn send_some(conn: std.os.Fd, data: [u8]) needs { std.sys.Net } {
+    let _ = std.sys.Net.send(conn, data) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn content_length(head: str) -> u64 {
+    let n = head.len()
+    let i: u64 = 0
+    while i + 15 <= n {
+        let tag = head[i..i + 15]
+        if tag == "Content-Length:" || tag == "content-length:" {
+            let p: u64 = i + 15
+            while p < n && head.byte(p) == ' ' { p = p + 1 }
+            let e: u64 = p
+            let v: u64 = 0
+            while e < n && head.byte(e) >= '0' && head.byte(e) <= '9' {
+                v = v * 10 + (head.byte(e).to_u64() - 48)
+                e = e + 1
+            }
+            return v
+        }
+        i = i + 1
+    }
+    0
+}
+
+priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv(conn, mut buf)?
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let at: u64 = std.text.find(text, "\r\n\r\n") catch { NotFound {} => continue }
+        let head = text[0..at].clone()
+        if n == 0 || text.len() >= at + 4 + content_length(head) { return text }
+    }
+}
+
+test "ask panel runs tools, streams text and reports usage over one request at a time" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, vault.ai.Transport } {
+        let ix = sample()
+        let on = vault.settings.VaultAi { read: true }
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+        let raw: i32 = std.os.into_raw(move listener)
+        let req1 = ""
+        let req2 = ""
+        let _ = try vault.keys.remove(.Hermes)
+        vault.keys.save(.Hermes, "sk-hermes-test")?
+        scope {
+            let server = fork {
+                let l: std.os.Fd = std.os.from_raw(raw)
+                defer std.sys.Net.close_quiet(move l)
+                let c1: std.os.Fd = std.sys.Net.accept(l)?
+                let first = read_request(c1) catch { std.sys.IoError { .. } => "" }
+                let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_note\",\"arguments\":\"{\\\"path\\\":\\\"Garden.md\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+                send_some(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${t1.len()}\r\nConnection: close\r\n\r\n")
+                send_some(c1, t1)
+                std.sys.Net.close_quiet(move c1)
+
+                let c2: std.os.Fd = std.sys.Net.accept(l)?
+                let second = read_request(c2) catch { std.sys.IoError { .. } => "" }
+                let a1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Las plantas son \"}}]}\n\n"
+                let a2 = "data: {\"choices\":[{\"delta\":{\"content\":\"[[Garden.md]]\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\n"
+                let a3 = "data: [DONE]\n\n"
+                let total = a1.len() + a2.len() + a3.len()
+                send_some(c2, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $total\r\nConnection: close\r\n\r\n")
+                send_some(c2, a1)
+                std.time.sleep(std.time.millis(300))
+                send_some(c2, a2)
+                send_some(c2, a3)
+                std.sys.Net.close_quiet(move c2)
+                let both = first.clone()
+                both.push("\n---\n")
+                both.push(second.clone())
+                both
+            }
+            let p = vault.chat.Panel.new()
+            p.open = true
+            p.set_mode(.Ask)
+            p.ai_port = port.to_i32()
+            p.ask.set_draft("Which plants are in the garden?")
+            p.submit_ai(.Some(.Hermes), "hermes-test", ix, on)
+            assert p.ai_waiting && p.busy()
+            let second_draft = "ignored"
+            p.ask.set_draft(second_draft)
+            p.submit_ai(.Some(.Hermes), "other", ix, on)
+            assert p.ask.turns.len() == 1 && p.ask.messages.len() == 1
+            let saw_partial = false
+            let guard: u64 = 0
+            while p.ai_waiting && guard < 2000 {
+                let _ = p.poll_ai(ix, on)
+                if p.ask.turns.len() == 1 && p.ask.turns[0].answer == "Las plantas son " && p.ai_waiting { saw_partial = true }
+                std.time.sleep(std.time.millis(5))
+                guard += 1
+            }
+            assert !p.ai_waiting && !p.busy()
+            assert saw_partial
+            assert p.ask.turns.len() == 1
+            assert p.ask.turns[0].answer == "Las plantas son Garden.md"
+            assert p.ask.turns[0].refs == ["Garden.md"]
+            assert p.ask.turns[0].prompt_tokens == 20 && p.ask.turns[0].completion_tokens == 5
+            assert p.ask.turns[0].sent.contains("Garden.md") && p.ask.read.contains("Garden.md")
+            assert p.ask.error.is_empty() && p.ask.draft.is_empty() && !p.busy()
+            let joined = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+            let split = std.text.find(joined, "\n---\n") ?? 0
+            req1 = joined[0..split].clone()
+            req2 = joined[split + 5..joined.len()].clone()
+            assert req1.contains("Which plants are in the garden?")
+            assert req1.contains("\"tools\"") && req1.contains("search_notes")
+            assert req1.contains("Authorization: Bearer sk-hermes-test")
+            assert !req1.contains("tomatoes")
+            assert req2.contains("<note path=\\\"Garden.md\\\">") && req2.contains("tomatoes")
+            assert req2.contains("\"role\":\"tool\"") && req2.contains("call_1")
+                    assert !p.ask.error.contains("sk-hermes-test")
+            assert !p.ask.request("m").contains("sk-hermes-test")
+            vault.keys.remove(.Hermes)?
+        }
+    }
+}
+
+test "ask retries a busy service once before text and reports errors without raw bodies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, vault.ai.Transport } {
+        let ix = sample()
+        let on = vault.settings.VaultAi { read: true }
+        let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
+        let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
+        let raw: i32 = std.os.into_raw(move listener)
+        let count: u64 = 0
+        let _ = try vault.keys.remove(.Hermes)
+        vault.keys.save(.Hermes, "sk-hermes-test")?
+        scope {
+            let server = fork {
+                let l: std.os.Fd = std.os.from_raw(raw)
+                defer std.sys.Net.close_quiet(move l)
+                let c1: std.os.Fd = std.sys.Net.accept(l)?
+                let _ = read_request(c1) catch { std.sys.IoError { .. } => "" }
+                send_some(c1, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbusy!!!")
+                std.sys.Net.close_quiet(move c1)
+                let c2: std.os.Fd = std.sys.Net.accept(l)?
+                let _ = read_request(c2) catch { std.sys.IoError { .. } => "" }
+                let ok = "data: {\"choices\":[{\"delta\":{\"content\":\"Listo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+                send_some(c2, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${ok.len()}\r\nConnection: close\r\n\r\n")
+                send_some(c2, ok)
+                std.sys.Net.close_quiet(move c2)
+                "2"
+            }
+            let p = vault.chat.Panel.new()
+            p.open = true
+            p.set_mode(.Ask)
+            p.ai_port = port.to_i32()
+            p.ask.set_draft("Hola")
+            p.submit_ai(.Some(.Hermes), "hermes-test", ix, on)
+            let guard: u64 = 0
+            while p.ai_waiting && guard < 2000 {
+                let _ = p.poll_ai(ix, on)
+                std.time.sleep(std.time.millis(5))
+                guard += 1
+            }
+            assert !p.ai_waiting && p.ask.turns.len() == 1
+            assert p.ask.turns[0].answer == "Listo" && p.ask.error.is_empty()
+            let done = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+            count = done.len()
+            assert count == 1 && done == "2"
+
+            // No key asks for one and leaves the draft in place; no request starts.
+            let missing = vault.chat.Panel.new()
+            missing.open = true
+            missing.set_mode(.Ask)
+            missing.ask.set_draft("Keep")
+            missing.submit_ai(.Some(.OpenAI), "m", ix, on)
+            assert missing.poll_ai(ix, on)
+            assert !missing.ai_waiting && missing.ask.turns.is_empty() && missing.ask.draft == "Keep"
+            assert missing.ask.error == vault.keys.absent_text(.OpenAI)
+            // No provider chosen.
+            let none = vault.chat.Panel.new()
+            none.open = true
+            none.set_mode(.Ask)
+            none.ask.set_draft("Keep")
+            none.submit_ai(.None, "m", ix, on)
+            assert none.ask.error == "Choose a provider in AI settings." && !none.busy()
+            // Direct 429 twice: one retry, then our wording.
+            let busy = vault.chat.Panel.new()
+            busy.open = true
+            busy.set_mode(.Ask)
+            busy.ask.set_draft("Keep")
+            busy.submit_ai(.Some(.Hermes), "hermes-test", ix, on)
+            busy.finish_ai(429, ix, on)
+            assert busy.ai_waiting && busy.busy() && busy.ask.error.is_empty()
+            busy.finish_ai(429, ix, on)
+            assert !busy.ai_waiting && busy.ask.turns.is_empty() && busy.ask.draft == "Keep"
+            assert busy.ask.error == vault.ai.error_text(429, .Hermes)
+            // Busy guard: a second question waits; stopping restores the draft.
+            busy.ask.set_draft("Again")
+            busy.submit_ai(.Some(.Hermes), "hermes-test", ix, on)
+            assert busy.ai_waiting
+            busy.submit_ai(.Some(.Hermes), "hermes-test", ix, on)
+            assert busy.ask.turns.len() == 1
+            busy.stop()
+            assert !busy.ai_waiting && !busy.busy() && busy.ask.turns.is_empty()
+            assert busy.ask.draft == "Again" && busy.ask.error == "Stopped waiting. The request may still run."
+            busy.reset()
+            assert busy.discard && !busy.ai_waiting && busy.ask.turns.is_empty()
+            vault.keys.remove(.Hermes)?
+        }
+    }
+}
+
+test "app routes Ask drafts, sends, copies and stops without starting a request" {
+    let s = vault.app.State.new()
+    let cmds = ui.Cmds<vault.app.Msg>.new()
+    s.chat.open = true
+    vault.app.update(mut s, .ChatMode { mode: vault.chat.Mode.Ask }, mut cmds)
+    assert s.chat.mode == .Ask
+    vault.app.update(mut s, .ChatDraft { text: "Hola" }, mut cmds)
+    assert s.chat.ask.draft == "Hola" && s.chat.active.draft.is_empty()
+    vault.app.update(mut s, .ChatSend, mut cmds)
+    assert s.chat.ask.error == "Choose a provider in AI settings." && !s.chat.busy()
+    vault.app.update(mut s, .AiProvider { provider: .Bf16 }, mut cmds)
+    vault.app.update(mut s, .AiModel { text: "model-x" }, mut cmds)
+    s.jobs.clear()
+    vault.app.update(mut s, .ChatSend, mut cmds)
+    assert s.chat.ai_waiting && s.chat.busy() && s.chat.ask.turns.len() == 1
+    vault.app.update(mut s, .ChatMode { mode: vault.chat.Mode.Chat }, mut cmds)
+    assert s.chat.mode == .Ask
+    vault.app.update(mut s, .AiCopy { text: "answer" }, mut cmds)
+    assert s.jobs.contains(.Copy("answer"))
+    vault.app.update(mut s, .ChatStop, mut cmds)
+    assert !s.chat.busy() && s.chat.ask.draft == "Hola" && s.chat.ask.turns.is_empty()
+    assert s.chat.ask.error == "Stopped waiting. The request may still run."
+}

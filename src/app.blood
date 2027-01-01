@@ -94,6 +94,8 @@ pub enum Msg {
     ToggleInfo
     ToggleChat
     ChatProvider { grok: bool }
+    ChatMode { mode: vault.chat.Mode }
+    AiCopy { text: str }
     ChatDraft { text: str }
     ChatAttach { selection: bool }
     ChatDetach
@@ -1147,10 +1149,16 @@ pub fn State.dirty_tabs(s: State) -> u64 {
     n
 }
 
-pub fn State.chat_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 176.0) }
+/// Height of the panel header: modes, plus one more row for the Chat controls.
+pub fn State.chat_head(s: State) -> f32 {
+    if s.chat.settings { 52.0 } else if s.chat.mode == .Chat { 84.0 } else { 44.0 }
+}
+
+/// Height of the conversation, between the header and the attachment and compose rows.
+pub fn State.chat_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 124.0 - s.chat_head()) }
 
 /// The settings screen takes the place of the conversation, attachment and compose rows.
-pub fn State.settings_h(s: State) -> f32 { s.chat_h() + 92.0 }
+pub fn State.settings_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 84.0) }
 
 /// Keys of the fields the app focuses, as `vault.view` nests them.
 priv fn chat_id() -> ui.Id { ui.key("root").child("frame").child("main").child("chat").child("compose").child("message") }
@@ -1482,7 +1490,11 @@ priv fn State.scroll(mut s: State, area: Area, by: f32) {
     let p = s.panes()
     match area {
         .Tree => s.tree_y = clamp(s.tree_y + by, s.tree_len().to_f32() * TREE_H + 12.0 - s.tree_view_h())
-        .Chat => s.chat.active.y = clamp(s.chat.active.y + by, s.chat.active.height() - s.chat_h())
+        .Chat => if s.chat.mode == .Chat {
+            s.chat.active.y = clamp(s.chat.active.y + by, s.chat.active.height() - s.chat_h())
+        } else {
+            s.chat.ask.y = clamp(s.chat.ask.y + by, s.chat.ask.height() - s.chat_h())
+        }
         .Settings => {
             let rows = vault.chat.setting_rows(s.chat, s.ai, s.ai_vault).len()
             s.chat.settings_y = clamp(s.chat.settings_y + by, rows.to_f32() * vault.chat.SETTING_H - s.settings_h())
@@ -1659,19 +1671,28 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.chat.open { s.grab = false; cmds.focus(chat_id()) } else { s.focus_editor(mut cmds) }
         }
         .ChatProvider(grok) => { s.chat.choose(grok); cmds.focus(chat_id()) }
-        .ChatDraft(text) => if s.chat.open && !s.chat.waiting { s.chat.active.draft = text; s.chat.active.error = "" }
-        .ChatAttach(selection) => if !s.tabs.is_empty() && !s.chat.waiting {
+        .ChatMode(mode) => if !s.chat.busy() { s.chat.set_mode(mode); cmds.focus(chat_id()) }
+        .AiCopy(text) => s.jobs.push(.Copy(text))
+        .ChatDraft(text) => if s.chat.open && !s.chat.busy() { s.chat.set_draft(text) }
+        .ChatAttach(selection) => if !s.tabs.is_empty() && !s.chat.busy() {
             let i = s.active
             let path = s.active_path()
             if selection {
                 let text = if s.tabs[i].mode != .Read && s.tabs[i].buf.has_selection() { s.tabs[i].buf.selected() } else { s.picked_text() }
                 s.chat.attach("Selection from $path", text)
-                if text.is_empty() { s.chat.active.error = "Select some text in the note first." }
+                if text.is_empty() {
+                    if s.chat.mode == .Chat { s.chat.active.error = "Select some text in the note first." }
+                    else { s.chat.ask.error = "Select some text in the note first." }
+                }
             } else { s.chat.attach(path, s.tabs[i].buf.text) }
             cmds.focus(chat_id())
         }
         .ChatDetach => { s.chat.attach("", ""); cmds.focus(chat_id()) }
-        .ChatSend => s.chat.submit()
+        .ChatSend => if s.chat.mode == .Ask {
+            let provider = s.ai.provider
+            let model = if provider is .Some(p) { s.ai.model(p) } else { "" }
+            s.chat.submit_ai(provider, model, s.ix, s.ai_vault)
+        } else { s.chat.submit() }
         .ChatStop => { s.chat.stop(); cmds.focus(chat_id()) }
         .ChatNew => { s.chat.clear(); cmds.focus(chat_id()) }
         .ChatCopy(at) => if at < s.chat.active.history.len() && at % 2 == 1 {
@@ -1978,7 +1999,7 @@ priv fn State.sync_graph(mut s: State) -> bool {
 priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
     let (total, view): (f32, f32) = match area {
         .Tree => (s.tree_len().to_f32() * TREE_H, s.tree_view_h())
-        .Chat => (s.chat.active.height(), s.chat_h())
+        .Chat => if s.chat.mode == .Chat { (s.chat.active.height(), s.chat_h()) } else { (s.chat.ask.height(), s.chat_h()) }
         .Settings => (vault.chat.setting_rows(s.chat, s.ai, s.ai_vault).len().to_f32() * vault.chat.SETTING_H, s.settings_h())
         .Backs => (s.back_rows().to_f32() * BACK_H, s.backs_view_h())
         .Tasks => (if s.tasks is .Some(b) { b.rows.len().to_f32() * TASK_H } else { return }, s.tasks_view_h())
@@ -1987,7 +2008,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
     }
     let now: f32 = match area {
         .Tree => s.tree_y
-        .Chat => s.chat.active.y
+        .Chat => if s.chat.mode == .Chat { s.chat.active.y } else { s.chat.ask.y }
         .Settings => s.chat.settings_y
         .Backs => s.backs_y
         .Tasks => if s.tasks is .Some(b) { b.y } else { return }
@@ -2625,10 +2646,12 @@ pub fn State.sync(mut s: State, mut fonts: vault.page.Fonts) -> bool needs { vau
     s.scroll(.Tree, 0.0)
     s.scroll(.Backs, 0.0)
     let changed = ix != s.tree_key.ix || folds != s.tree_key.folds || tag != s.tree_key.name || path != s.backs_key.name || tree_y != s.tree_y || backs_y != s.backs_y
-    if s.chat.open {
+    if s.chat.open && !s.chat.settings {
         let width = s.panes().info - 54.0
         let h = s.chat_h()
-        if s.chat.active.layout(width, h) { changed = true }
+        if s.chat.mode == .Chat {
+            if s.chat.active.layout(width, h) { changed = true }
+        } else if s.chat.ask.layout(width, h) { changed = true }
     }
     if s.sync_graph() { changed = true }
     if s.sync_tasks() { changed = true }

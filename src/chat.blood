@@ -17,8 +17,12 @@ pub struct Thread {
     priv captions: Vec<str> = []
 }
 
+@derive(Copy, Eq, Show)
+pub enum Mode { Ask, Agent, Chat }
+
 pub struct Panel {
     pub open: bool = false
+    pub mode: Mode = .Chat
     pub grok: bool = false
     pub active: Thread = Thread {}
     priv other: Thread = Thread {}
@@ -39,20 +43,55 @@ pub struct Panel {
     priv fetch_provider: Option<vault.ai.Provider> = .None
     priv queued_models: bool = false
     priv models_retried: bool = false
+    /// Ask conversation, its sent notes and live lines.
+    pub ask: vault.agent.Session = vault.agent.Session.new()
+    pub ai_waiting: bool = false
+    /// Local port used in tests instead of the destination default. Zero in the app.
+    pub ai_port: i32 = 0
+    priv ai_queued: bool = false
+    priv ai_provider: Option<vault.ai.Provider> = .None
+    priv ai_model: str = ""
+    priv ai_read: bool = false
+    priv ai_retried: bool = false
+    priv ai_got_text: bool = false
+    priv ai_stream: vault.ai.Stream = vault.ai.Stream.new()
+    priv ai_offset: u64 = 0
 }
 
 pub fn Panel.new() -> Panel { Panel {} }
 
 pub fn Panel.clear(mut p: Panel) {
-    if !p.waiting { p.active = Thread {} }
+    if p.mode == .Chat {
+        if !p.waiting { p.active = Thread {} }
+    } else if !p.ai_waiting && !p.ai_queued {
+        p.ask.clear()
+    }
 }
 
 pub fn Panel.reset(mut p: Panel) {
-    p = Panel { discard: p.waiting || p.discard || p.loading_models || p.queued_models }
+    p = Panel { discard: p.waiting || p.discard || p.loading_models || p.queued_models || p.ai_waiting || p.ai_queued }
 }
 
-/// One request at a time: chat and the model list share the transport.
-pub fn Panel.busy(p: Panel) -> bool { p.waiting || p.loading_models || p.queued_models }
+/// One request at a time: chat, questions and the model list share the transport.
+pub fn Panel.busy(p: Panel) -> bool { p.waiting || p.loading_models || p.queued_models || p.ai_waiting || p.ai_queued }
+
+pub fn Panel.set_mode(mut p: Panel, mode: Mode) { p.mode = mode }
+
+pub fn Panel.set_draft(mut p: Panel, text: str) {
+    if !p.open || p.busy() { return }
+    if p.mode == .Chat {
+        p.active.draft = text.clone()
+        p.active.error = ""
+    } else { p.ask.set_draft(text) }
+}
+
+pub fn Panel.draft(p: Panel) -> str {
+    if p.mode == .Chat { p.active.draft.clone() } else { p.ask.draft.clone() }
+}
+
+pub fn Panel.question_ready(p: Panel) -> bool {
+    if p.mode == .Chat { !p.active.draft.trim().is_empty() } else { !p.ask.draft.trim().is_empty() }
+}
 
 pub fn Panel.toggle_settings(mut p: Panel) {
     p.settings = !p.settings
@@ -75,13 +114,25 @@ pub fn Panel.load_models(mut p: Panel, provider: vault.ai.Provider) {
 }
 
 pub fn Panel.choose(mut p: Panel, grok: bool) {
-    if p.waiting || grok == p.grok { return }
+    if p.busy() || grok == p.grok { return }
     let next = std.mem.replace(mut p.other, Thread {})
     p.other = std.mem.replace(mut p.active, move next)
     p.grok = grok
 }
 
 pub fn Panel.stop(mut p: Panel) {
+    if p.ai_waiting {
+        let message = "Stopped waiting. The request may still run."
+        if !p.ask.partial(message) { p.ask.fail(message) }
+        p.discard = true
+        p.ai_waiting = false
+        p.ai_queued = false
+        p.ai_provider = .None
+        p.ai_stream = vault.ai.Stream.new()
+        p.ai_offset = 0
+        p.ai_got_text = false
+        return
+    }
     if !p.waiting { return }
     p.discard = true
     p.queued = false
@@ -90,7 +141,11 @@ pub fn Panel.stop(mut p: Panel) {
 }
 
 pub fn Panel.attach(mut p: Panel, label: str, text: str) {
-    if p.waiting { return }
+    if p.busy() { return }
+    if p.mode != .Chat {
+        p.ask.attach(label, text)
+        return
+    }
     p.active.label = ""
     p.active.attachment = ""
     p.active.error = ""
@@ -235,6 +290,160 @@ pub fn Panel.finish_models(mut p: Panel, code: i32, raw: str) {
     p.loading_models = false
     p.queued_models = false
     p.fetch_provider = .None
+}
+
+/// Starts an Ask question when a provider and model are chosen. No network call is made here.
+pub fn Panel.submit_ai(mut p: Panel, provider: Option<vault.ai.Provider>, model: str, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) {
+    if !p.open || p.busy() || p.ask.draft.trim().is_empty() { return }
+    if provider is .None { p.ask.error = "Choose a provider in AI settings."; return }
+    if model.trim().is_empty() { p.ask.error = "Choose a model in AI settings."; return }
+    if !p.ask.submit(ix, vault_ai) { return }
+    p.ai_provider = provider
+    p.ai_model = model.clone()
+    p.ai_read = vault_ai.read
+    p.ai_retried = false
+    p.ai_got_text = false
+    p.ai_stream = vault.ai.Stream.new()
+    p.ai_offset = 0
+    p.ai_waiting = true
+    p.ai_queued = true
+}
+
+priv fn Panel.ai_done(mut p: Panel) {
+    p.ai_waiting = false
+    p.ai_queued = false
+    p.ai_provider = .None
+    p.ai_stream = vault.ai.Stream.new()
+    p.ai_offset = 0
+    p.ai_got_text = false
+    p.ai_retried = false
+}
+
+priv fn Panel.fail_ai(mut p: Panel, message: str) {
+    p.ask.fail(message)
+    p.ai_done()
+}
+
+priv fn Panel.begin_ai(mut p: Panel, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) needs { std.sys.Env, ui.desktop.CredentialHost, vault.ai.Transport } {
+    p.ai_queued = false
+    let chosen = p.ai_provider
+    if chosen is .None { p.fail_ai("Choose a provider in AI settings."); return }
+    let provider = chosen ?? vault.ai.Provider.Bf16
+    let key_text = ""
+    if provider.uses_key() {
+        let found = vault.keys.read(provider) catch { e => {
+            p.fail_ai(vault.keys.read_error(e))
+            return
+        } }
+        if found is .None {
+            p.fail_ai(vault.keys.absent_text(provider))
+            return
+        }
+        key_text = found ?? ""
+    }
+    let body = p.ask.request(p.ai_model.clone())
+    if body.len() > vault.agent.MAX_BODY_BYTES {
+        p.fail_ai("Conversation over 256 KiB. Start a new chat.")
+        return
+    }
+    p.ai_stream = vault.ai.Stream.new()
+    p.ai_offset = 0
+    p.ai_got_text = false
+    let port: i32 = if p.ai_port > 0 { p.ai_port } else if provider is .Hermes {
+        let raw = std.sys.Env.var("BLOODVAULT_HERMES_PORT") ?? "8642"
+        let v = std.num.parse_u64(raw) ?? 0
+        if v == 0 || v > 65535 { p.fail_ai("Check BLOODVAULT_HERMES_PORT."); return }
+        v.to_i32()
+    } else { 0 }
+    p.ask.begin_response()
+    let code = vault.ai.Transport.start(provider.dest(), port, vault.ai.IDLE_MS, std.bytes.of_str(key_text).view_of(), std.bytes.of_str(body).view_of())
+    if code != 0 { p.finish_ai(code, ix, vault_ai) }
+}
+
+/// Handles a finished HTTP response or error, including one retry before any text arrived.
+pub fn Panel.finish_ai(mut p: Panel, code: i32, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) {
+    if !p.ai_waiting { return }
+    p.ai_stream.flush()
+    let provider = p.ai_provider ?? vault.ai.Provider.Bf16
+    if code != 200 {
+        if vault.ai.retryable(code, p.ai_got_text, p.ai_retried) {
+            p.ai_retried = true
+            p.ai_queued = true
+            p.ai_got_text = false
+            p.ai_stream = vault.ai.Stream.new()
+            p.ai_offset = 0
+            return
+        }
+        p.ask.add_usage(p.ai_stream.usage)
+        let text = p.ai_stream.text.clone()
+        let calls = p.ai_stream.tool_calls()
+        let message = vault.ai.error_text(code, provider)
+        if !text.is_empty() && calls.is_empty() {
+            p.ask.show_stream(text)
+            if p.ask.finish_answer(ix, vault_ai) {
+                p.ask.error = message.clone()
+            } else { p.ask.fail(message.clone()) }
+        } else { p.ask.fail(message.clone()) }
+        p.ai_done()
+        return
+    }
+    p.ask.add_usage(p.ai_stream.usage)
+    let calls = p.ai_stream.tool_calls()
+    let text = p.ai_stream.text.clone()
+    if p.ai_stream.bad && text.is_empty() && calls.is_empty() {
+        p.fail_ai("Invalid reply from the service.")
+        return
+    }
+    if !text.is_empty() { p.ask.show_stream(text.clone()) }
+    if !calls.is_empty() {
+        let more = p.ask.take_tools(text, calls, ix, vault_ai)
+        if more {
+            p.ai_stream = vault.ai.Stream.new()
+            p.ai_offset = 0
+            p.ai_got_text = false
+            p.ai_retried = false
+            p.ai_queued = true
+            p.ask.begin_response()
+            return
+        }
+        let limit_note = p.ask.error.clone()
+        if !p.ask.finish_answer(ix, vault_ai) {
+            if !limit_note.is_empty() { p.fail_ai(limit_note) }
+            else { p.fail_ai("No text in the reply.") }
+            return
+        }
+        p.ai_done()
+        return
+    }
+    if text.trim().is_empty() { p.fail_ai("No text in the reply."); return }
+    if !p.ask.finish_answer(ix, vault_ai) { p.fail_ai("No text in the reply."); return }
+    p.ai_done()
+}
+
+/// Moves Ask replies forward. Reads only new bytes and keeps the text on screen as it arrives.
+pub fn Panel.poll_ai(mut p: Panel, ix: vault.index.Index, vault_ai: vault.settings.VaultAi) -> bool needs { std.sys.Env, ui.desktop.CredentialHost, vault.ai.Transport } {
+    if p.discard { vault.ai.Transport.drop(); p.discard = false }
+    if !p.ai_waiting { return false }
+    if p.ai_queued { p.begin_ai(ix, vault_ai); return true }
+    let code = vault.ai.Transport.status()
+    let buf = std.bytes.Bytes.zeroed(65536)
+    let out: [u8] = buf.slice_mut(0u64, 65536u64)
+    let n = vault.ai.Transport.read(mut out, p.ai_offset)
+    let before = p.ai_stream.text.len()
+    let bytes = buf.into_vec()
+    if n > 0 {
+        p.ai_offset += n
+        p.ai_stream.feed(bytes[0..n])
+    }
+    if p.ai_stream.text.len() != before {
+        p.ai_got_text = true
+        p.ask.show_stream(p.ai_stream.text.clone())
+    }
+    if code == 0 && n > 0 { return true }
+    if code == 0 { return false }
+    vault.ai.Transport.drop()
+    p.finish_ai(code, ix, vault_ai)
+    true
 }
 
 pub const LINE_H: f32 = 22.0

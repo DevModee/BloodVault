@@ -216,3 +216,100 @@ pub fn find_all(text: str, term: str) -> Vec<(u64, u64)> {
     }
     out
 }
+
+/// Folded words of a question for [[relevant]]. Short words and punctuation are dropped.
+priv fn question_terms(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let folded = vault.scan.fold(raw)
+    let cur = ""
+    let i: u64 = 0
+    while i < folded.len() {
+        let d = std.text.decode_char(folded, i)
+        let c = d.c
+        let ascii = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        let word = c >= 128 && !(c >= 0xa1 && c <= 0xbf) && !(c >= 0x2000 && c <= 0x206f)
+        if ascii || word {
+            std.text.push_char(mut cur, std.text.Char(d.c))
+        } else if !cur.is_empty() {
+            if cur.len() >= 2 && !out.contains(cur) { out.push(cur.clone()) }
+            cur = ""
+        }
+        i += d.len
+    }
+    if cur.len() >= 2 && !out.contains(cur) { out.push(cur) }
+    out
+}
+
+/// Words matched by a note, choosing the rarest term that appears in its text for the line.
+priv fn note_line(note: vault.index.Note, terms: Vec<str>, df: Vec<u64>) -> (u32, bool) {
+    let best = ""
+    let best_rare: u64 = 0
+    let found = false
+    for i in 0..terms.len() {
+        if !note.text_fold.contains(terms[i]) { continue }
+        let rare = df[i]
+        if !found || rare < best_rare {
+            best = terms[i].clone()
+            best_rare = rare
+            found = true
+        }
+    }
+    if !found { return (0, false) }
+    if first_line(note, best) is .Some(line) { (line, true) } else { (0, false) }
+}
+
+/// Search for questions: every word counts, rare words count more, accents and case are ignored,
+/// and all words do not have to appear. Folders and `ai: false` notes are left out.
+pub fn relevant(ix: vault.index.Index, raw: str, folders: Vec<str>, limit: u64) -> Vec<Hit> {
+    let terms = question_terms(raw)
+    let out: Vec<Hit> = []
+    if terms.is_empty() { return out }
+    let n = ix.notes.len()
+    let ok: Vec<bool> = Vec.with_capacity(n)
+    let df: Vec<u64> = Vec.filled(terms.len(), 0u64)
+    for i in 0..n {
+        let note = ix.notes[i]
+        let keep = !vault.settings.excluded(note.path, note.text, folders)
+        ok.push(keep)
+        if !keep { continue }
+        for t in 0..terms.len() {
+            if note.text_fold.contains(terms[t]) || note.name_fold.contains(terms[t]) { df[t] += 1 }
+        }
+    }
+    let found: Vec<Hit> = []
+    for i in 0..n {
+        if !ok[i] { continue }
+        let note = ix.notes[i]
+        let matched: u64 = 0
+        let score: i64 = 0
+        for t in 0..terms.len() {
+            let term = terms[t]
+            let in_name = note.name_fold.contains(term)
+            let in_text = note.text_fold.contains(term)
+            let in_path = note.path_fold.contains(term)
+            if !in_name && !in_text && !in_path { continue }
+            matched += 1
+            let rare = (100000u64 / (1 + df[t])).to_i64()
+            score += rare + 100
+            if in_name { score += 300 }
+            if in_path && !in_name { score += 40 }
+        }
+        if matched == 0 { continue }
+        // More distinct words found always beats a single rare match.
+        let total = score + matched.to_i64() * 250
+        found.push(Hit { note: i.to_u32(), line: 0, in_text: false, score: total })
+    }
+    found.sort_by { a, b =>
+        let by = b.score.cmp(a.score)
+        if by is .Equal { a.note.cmp(b.note) } else { by }
+    }
+    let cap = if limit == 0 { 12 } else { std.num.min(limit, 50) }
+    for k in 0..std.num.min(found.len(), cap) {
+        let h = found[k]
+        let (line, in_text) = note_line(ix.notes[h.note.to_u64()], terms, df)
+        h.line = line
+        h.in_text = in_text
+        out.push(h)
+    }
+    out
+}
