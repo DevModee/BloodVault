@@ -626,18 +626,32 @@ pub fn setting_rows(p: Panel, settings: vault.settings.Settings, vault_ai: vault
     rows
 }
 
-pub struct Line { pub message: u64, pub heading: bool, pub text: str }
+pub struct Line {
+    pub message: u64
+    pub heading: bool = false
+    pub text: str = ""
+    /// The formatted runs of a reply, which has no `text`.
+    pub segs: Vec<vault.page.Seg> = []
+    pub code: bool = false
+}
 
 pub fn Thread.height(t: Thread) -> f32 { t.lines.len().to_f32() * LINE_H + 16.0 }
 
-/// Wrap once on arrival or resize. Display replies as text, never as active note content.
-pub fn Thread.layout(mut t: Thread, width: f32, h: f32) -> bool needs { vault.page.Metrics } {
+/// Wrap once on arrival or resize. Replies are formatted, never active note content.
+pub fn Thread.layout(mut t: Thread, width: f32, h: f32, mut fonts: vault.page.Fonts) -> bool needs { vault.page.Metrics } {
     if t.width != width { t.width = width; t.lines.clear(); t.shown = 0 }
     let before = t.y
     let added = t.shown < t.history.len()
     for i in t.shown..t.history.len() {
         t.lines.push(Line { message: i, heading: true, text: "" })
-        let text = if i % 2 == 0 { t.captions[i / 2].clone() } else { t.history[i].content.clone() }
+        if i % 2 == 1 {
+            for row in vault.page.reply(t.history[i].content, width, LINE_H, mut fonts) {
+                t.lines.push(Line { message: i, segs: row.segs.clone(), code: row.code })
+            }
+            t.lines.push(Line { message: i })
+            continue
+        }
+        let text = t.captions[i / 2].clone()
         for row in vault.edit.wrap(text, (width / 6.9).to_u64()) {
             let at = row.start
             loop {

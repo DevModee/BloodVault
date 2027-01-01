@@ -62,9 +62,10 @@ test "attachment size, scrolling and switching vaults" {
     p.submit()
     p.finish(200, HERMES)
     provide { vault.page.Metrics.Grid } {
-        assert p.active.layout(260.0, 120.0)
+        let fonts = vault.page.Fonts.new()
+        assert p.active.layout(260.0, 120.0, mut fonts)
         assert p.active.y > 0.0 && p.active.y + 120.0 == p.active.height()
-        assert !p.active.layout(260.0, 120.0)
+        assert !p.active.layout(260.0, 120.0, mut fonts)
     }
     p.choose(true)
     p.active.draft = "pending"

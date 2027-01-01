@@ -3040,7 +3040,7 @@ pub fn State.sync(mut s: State, mut fonts: vault.page.Fonts) -> bool needs { vau
         let width = s.panes().info - 54.0
         let h = s.chat_h()
         if s.chat.mode == .Chat {
-            if s.chat.active.layout(width, h) { changed = true }
+            if s.chat.active.layout(width, h, mut fonts) { changed = true }
         } else if s.chat.ask.layout(width, h, mut fonts) { changed = true }
     }
     if s.review.shown {

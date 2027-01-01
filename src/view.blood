@@ -1873,8 +1873,10 @@ priv fn chat(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                             if line.heading {
                                 put(mut v, if mine { "You" } else { name.clone() }, 20.0, 12.0, 100.0, 12.5, 2, if mine { th.muted } else { th.link })
                                 if !mine { choice(th, mut v, "copy", "Copy", 52.0, 22.0, false, .ChatCopy(line.message)) }
+                            } else if !mine {
+                                reply_line(th, mut v, line.segs, line.code, 20.0, w - 54.0)
                             } else if !line.text.is_empty() {
-                                put(mut v, line.text, 20.0, 12.0, w - 42.0, 14.0, 0, if mine { th.soft } else { th.text })
+                                put(mut v, line.text, 20.0, 12.0, w - 42.0, 14.0, 0, th.soft)
                             }
                         }
                     }
