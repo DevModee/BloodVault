@@ -68,6 +68,9 @@ pub fn Done.now_at(d: Done) -> str { if d.moved { d.to.clone() } else { d.path.c
 @derive(Copy, Eq, Show)
 pub enum Origin { Agent, Inline, Link }
 
+/// True for a change the user just asked for on the open note: Enter accepts it, Escape drops it.
+pub fn Origin.from_card(o: Origin) -> bool { o == .Inline || o == .Link }
+
 @derive(Copy, Eq, Show)
 pub enum RowKind { Head, Note, Part, Same, Added, Removed, Gap }
 

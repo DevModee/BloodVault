@@ -1281,7 +1281,7 @@ priv fn apply_changes(mut s: vault.app.State, which: Option<u64>) needs { std.sy
     }
     if failed > 0 { s.say("Applied $count, $failed not applied. See the review", true) }
     else if count > 0 { s.say("Applied changes to $count ${if count == 1 { "note" } else { "notes" }}") }
-    if failed == 0 && s.review.origin == .Inline && s.review.pending() == 0 {
+    if failed == 0 && s.review.origin.from_card() && s.review.pending() == 0 {
         s.review.shown = false
         s.grab = true
     }
