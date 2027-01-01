@@ -2270,3 +2270,37 @@ test "suggested links are proposed at the cursor and written only after review" 
         assert get(root, "Drip.md")? == "Irrigation emitters.\n[[Filters]]"
     }
 }
+
+test "notes edited, deleted or renamed while the agent works are left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Edited.md", "one\n")?
+        put(root, "Deleted.md", "two\n")?
+        put(root, "Renamed.md", "three\n")?
+        let s = agent(root)?
+        send(mut s, .Open { path: "Edited.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        send(mut s, .ChatDraft("change all"))
+        send(mut s, .ChatSend)
+        reply(mut s, "", [
+            ("replace_text", "{\"path\":\"Edited.md\",\"old_text\":\"one\",\"new_text\":\"1\"}"),
+            ("replace_text", "{\"path\":\"Deleted.md\",\"old_text\":\"two\",\"new_text\":\"2\"}"),
+            ("move_note", "{\"from\":\"Renamed.md\",\"to\":\"Other.md\"}"),
+            ("create_note", "{\"path\":\"New.md\",\"content\":\"agent\\n\"}"),
+        ])
+        s.tabs[s.active].buf.place(0, false)
+        send(mut s, .Edit(.Insert("mine ")))
+        std.sys.Fs.remove("$root/Deleted.md")?
+        std.sys.Fs.rename("$root/Renamed.md", "$root/Elsewhere.md")?
+        put(root, "New.md", "someone else\n")?
+        reply(mut s, "Done.", [])
+        assert s.review.pending() == 4
+        send(mut s, .ReviewAcceptAll)
+        assert s.tabs[s.active].buf.text == "mine one\n"
+        assert !std.sys.Fs.exists("$root/Deleted.md")? && !std.sys.Fs.exists("$root/Other.md")?
+        assert get(root, "Elsewhere.md")? == "three\n" && get(root, "New.md")? == "someone else\n"
+        assert s.review.batch.is_empty()
+    }
+}
