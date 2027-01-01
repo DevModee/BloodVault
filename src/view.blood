@@ -2001,6 +2001,10 @@ priv fn ai_settings(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>)
                             let text = fit(mut v, "Dot folders and ai: false notes stay out.", inner, 11.5, 0)
                             put(mut v, text, 10.0, mid, inner, 11.5, 0, th.muted)
                         }
+                        .Hint { text } => {
+                            let shown = fit(mut v, text, inner, 11.5, 0)
+                            put(mut v, shown, 10.0, mid, inner, 11.5, 0, th.muted)
+                        }
                         .Notice { text } => {
                             let shown = fit(mut v, text, inner, 12.0, 0)
                             put(mut v, shown, 10.0, mid, inner, 12.0, 0, th.link)

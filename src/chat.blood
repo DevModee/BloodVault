@@ -574,6 +574,7 @@ pub enum Setting {
     ExcludeItem { at: u64, path: str }
     ExcludeHint
     Notice { text: str }
+    Hint { text: str }
 }
 
 /// The rows of the settings screen, in order.
@@ -601,6 +602,12 @@ pub fn setting_rows(p: Panel, settings: vault.settings.Settings, vault_ai: vault
             }
         }
         if provider.uses_key() { rows.push(.Key) }
+        if provider is .Ollama {
+            // Its compatible API cannot set the window, and it does not say when it cuts.
+            rows.push(.Hint { text: "Ollama may silently cut long requests:" })
+            rows.push(.Hint { text: "4k tokens by default under 24 GB VRAM." })
+            rows.push(.Hint { text: "Raise it in Ollama. Agent needs tools." })
+        }
     }
     rows.push(.Heading { text: "Vault access" })
     rows.push(.VaultScope)
