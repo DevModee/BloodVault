@@ -516,3 +516,16 @@ test "agent mode needs vault access and offers no way to delete" {
     let sent = s.request("m")
     assert sent.contains("replace_text") && sent.contains("move_note") && !sent.contains("delete_note")
 }
+
+test "the round after the last tool round asks for words, not tools" {
+    let ix = sample()
+    let ai = vault.settings.VaultAi { read: true }
+    let s = vault.agent.Session.new()
+    s.set_draft("rent?")
+    assert s.submit(ix, ai)
+    for i in 0..vault.agent.ASK_STEPS {
+        assert s.request("m").contains("\"tool_choice\":\"auto\"")
+        assert s.take_tools("", [call("c$i", "search_notes", "{\"query\":\"rent\"}")], ix, ai)
+    }
+    assert s.request("m").contains("\"tool_choice\":\"none\"")
+}
