@@ -15,3 +15,26 @@ test "an action says what to do, and a custom one needs words" {
     assert vault.assist.instruction(.Custom, "Use a table") == .Some("Use a table")
     assert vault.assist.output_limit(10) == 4096 && vault.assist.output_limit(200000) == 16384
 }
+
+test "the query prompt takes property names and tags, never note text or excluded notes" {
+    let ix = vault.index.build([
+        vault.index.Note.new("A.md", "---\nDue Date: 2026-01-01\nowner: Jo\n---\nsecret body #work\n"),
+        vault.index.Note.new("B.md", "---\nowner: Al\n---\n#work #home\n"),
+        vault.index.Note.new("C.md", "---\nai: false\nhidden-key: 1\n---\n#private\n"),
+        vault.index.Note.new("Vault/D.md", "---\nfolder-key: 1\n---\n#folder-tag\n"),
+    ], [])
+    let (keys, tags) = vault.assist.vocabulary(ix, ["Vault"])
+    assert keys == "owner, due-date"
+    assert tags == "#work, #home"
+    let sent = vault.assist.query_prompt("open tasks", "2026-04-04", keys, tags)
+    assert !sent.contains("secret") && !sent.contains("Jo") && sent.contains("2026-04-04")
+}
+
+test "a query reply loses its fence and lands on lines of its own" {
+    assert vault.assist.clean_query("```dataview\nLIST FROM #a\n```") == "LIST FROM #a"
+    assert vault.assist.clean_query("Here:\n```\nTASK\nWHERE !completed\n```\nDone") == "TASK\nWHERE !completed"
+    assert vault.assist.clean_query("  LIST  ") == "LIST"
+    assert vault.assist.query_block("", "LIST") == "```dataview\nLIST\n```\n"
+    assert vault.assist.query_block("text", "LIST") == "\n\n```dataview\nLIST\n```\n"
+    assert vault.assist.query_block("text\n", "LIST") == "\n```dataview\nLIST\n```\n"
+}

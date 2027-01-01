@@ -123,6 +123,9 @@ pub enum Msg {
     InlineRun { action: vault.assist.Action }
     AssistField { text: str }
     AssistClose
+    QueryOpen
+    QueryRun
+    QueryInsert
     AiExcludedDraft { text: str }
     AiExcludeAdd
     AiExcludeRemove { path: str }
@@ -1172,6 +1175,68 @@ priv fn State.open_inline(mut s: State, mut cmds: ui.Cmds<Msg>) {
     cmds.focus(assist_id())
 }
 
+/// Opens the card that writes a Dataview query at the cursor.
+priv fn State.open_query(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.dialog is .None) || s.tabs.is_empty() || s.tabs[s.active].canvas is .Some(_) { return }
+    let i = s.active
+    if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
+    if s.tabs[i].mode == .Read { s.say("Edit the note and put the cursor where the query goes", true); return }
+    if !s.ready_for_ai() { return }
+    s.palette = .None
+    s.review.shown = false
+    s.assist = vault.assist.Assist { card: .Some(.Query), path: s.tabs[i].path.clone() }
+    cmds.focus(assist_id())
+}
+
+priv fn State.run_query(mut s: State) {
+    if !(s.assist.card == .Some(.Query)) || s.assist.busy { return }
+    let request = s.assist.field.trim().clone()
+    if request.is_empty() { s.assist.error = "Write what the query should show."; return }
+    if request.len() > vault.assist.MAX_INSTRUCTION_BYTES { s.assist.error = "Keep the request under 1 KiB."; return }
+    let (keys, tags) = vault.assist.vocabulary(s.ix, s.ai_vault.excluded)
+    s.assist.asked = vault.assist.query_prompt(request, s.date_key, keys, tags)
+    s.assist.query = ""
+    s.assist.sample = []
+    s.assist.retried = false
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.QUERY_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: s.assist.asked.clone() },
+    ], 4096)
+}
+
+/// Runs the reply on this computer. A query the engine refuses goes back once with the reason.
+priv fn State.query_reply(mut s: State, reply: str) {
+    let query = vault.assist.clean_query(reply)
+    let result = vault.dql.run(s.ix, query, s.date_key, s.skipped)
+    if result.error.is_empty() {
+        s.assist.query = query
+        s.assist.count = result.rows.len()
+        s.assist.sample = vault.assist.sample_rows(s.ix, result)
+        return
+    }
+    if s.assist.retried { s.assist.error = "The model could not write a query that works here. ${result.error}"; return }
+    s.assist.retried = true
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.QUERY_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: s.assist.asked.clone() },
+        vault.ai.ChatMessage { role: "assistant", content: query.clone() },
+        vault.ai.ChatMessage { role: "user", content: "That query failed: ${result.error}. Reply with only the corrected query." },
+    ], 4096)
+}
+
+priv fn State.insert_query(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.assist.card == .Some(.Query)) || s.assist.query.is_empty() { return }
+    let query = s.assist.query.clone()
+    let i = match s.tab_of(s.assist.path) { .Some(i) => i, .None => { s.assist.error = "The note was closed. Nothing was inserted."; return } }
+    s.assist = vault.assist.Assist.new()
+    s.front(i)
+    let (at, _) = s.tabs[i].buf.selection()
+    let block = vault.assist.query_block(s.tabs[i].buf.text[0..at], query)
+    s.tabs[i].buf.place(s.tabs[i].buf.selection().1, false)
+    s.edit(.Insert(block))
+    s.focus_editor(mut cmds)
+}
+
 /// True when a request can be made. Otherwise says why and shows the settings.
 priv fn State.ready_for_ai(mut s: State) -> bool {
     if s.ai.provider is .None {
@@ -1191,13 +1256,9 @@ priv fn State.ready_for_ai(mut s: State) -> bool {
     true
 }
 
-/// Sends one system message and one user message to the chosen provider.
-priv fn State.send_once(mut s: State, system: str, user: str, limit: u64) {
+/// Sends a one-off request to the chosen provider.
+priv fn State.send_once(mut s: State, move messages: Vec<vault.ai.ChatMessage>, limit: u64) {
     let provider = s.ai.provider ?? return
-    let messages: Vec<vault.ai.ChatMessage> = [
-        vault.ai.ChatMessage { role: "system", content: system.clone() },
-        vault.ai.ChatMessage { role: "user", content: user.clone() },
-    ]
     let body = vault.ai.request_body(s.ai.model(provider), messages, "", true, limit, provider.limit_field())
     if body.len() > vault.agent.MAX_BODY_BYTES { s.assist.error = "That is too much text for one request."; return }
     if !s.chat.ask_once(provider, body) { s.assist.error = "Wait for the current AI request to finish."; return }
@@ -1210,7 +1271,10 @@ priv fn State.run_inline(mut s: State, action: vault.assist.Action) {
     let what = vault.assist.instruction(action, s.assist.field) ?? { s.assist.error = "Write what to change first."; return }
     if what.len() > vault.assist.MAX_INSTRUCTION_BYTES { s.assist.error = "Keep the instruction under 1 KiB."; return }
     let prompt = vault.assist.inline_prompt(what, s.assist.old)
-    s.send_once(vault.assist.INLINE_SYSTEM, prompt, vault.assist.output_limit(s.assist.old.len()))
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.INLINE_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: prompt },
+    ], vault.assist.output_limit(s.assist.old.len()))
 }
 
 /// Takes the reply of a one-off request, if one arrived.
@@ -1222,7 +1286,11 @@ pub fn State.take_assist(mut s: State) -> bool {
     if reply.code != 200 { s.assist.error = vault.ai.error_text(reply.code, reply.provider); return true }
     if reply.finish == "length" { s.assist.error = "The reply was cut off. Select less text."; return true }
     if reply.text.trim().is_empty() { s.assist.error = "No text in the reply."; return true }
-    if s.assist.card == .Some(.Inline) { s.inline_reply(reply.text.clone()) }
+    match s.assist.card {
+        .Some(.Inline) => s.inline_reply(reply.text.clone())
+        .Some(.Query) => s.query_reply(reply.text.clone())
+        .None => {}
+    }
     true
 }
 
@@ -1846,6 +1914,9 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .InlineRun(action) => s.run_inline(action)
         .AssistField(text) => if !s.assist.busy { s.assist.field = text.clone(); s.assist.error = "" }
         .AssistClose => { s.close_assist(); s.focus_editor(mut cmds) }
+        .QueryOpen => s.open_query(mut cmds)
+        .QueryRun => s.run_query()
+        .QueryInsert => s.insert_query(mut cmds)
         .AiVaultRead(read) => if s.ai_vault.read != read {
             s.ai_vault.read = read
             s.jobs.push(.AiVault)
@@ -2169,6 +2240,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("template", "Insert a template", "Ctrl+Shift+I"))
         out.push(("find", "Find in this note", "Ctrl+F"))
         out.push(("inline", "AI: edit the selection", "Ctrl+Shift+E"))
+        out.push(("query", "AI: write a Dataview query", ""))
         out.push(("replace", "Find and replace", "Ctrl+H"))
         out.push(("rename", "Rename or move this note", "F2"))
         out.push(("delete", "Delete this note", ""))
@@ -2199,6 +2271,7 @@ priv fn command_msg(id: str) -> Msg {
         "ai-settings" => .ChatSettings
         "review" => .ReviewOpen
         "inline" => .InlineOpen
+        "query" => .QueryOpen
         "mode" => .ToggleMode
         "split" => .SetMode(.Split)
         "task" => .ToggleTask

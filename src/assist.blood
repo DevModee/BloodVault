@@ -3,9 +3,12 @@ namespace vault.assist
 
 pub const MAX_SELECTION_BYTES: u64 = 32768
 pub const MAX_INSTRUCTION_BYTES: u64 = 1024
+pub const PREVIEW_ROWS: u64 = 5
+const MAX_KEYS: u64 = 80
+const MAX_TAGS: u64 = 150
 
 @derive(Copy, Eq, Show)
-pub enum Tool { Inline }
+pub enum Tool { Inline, Query }
 
 @derive(Copy, Eq, Show)
 pub enum Action { Fix, Shorten, Expand, Translate, Custom }
@@ -21,6 +24,13 @@ pub struct Assist {
     pub path: str = ""
     pub at: u64 = 0
     pub old: str = ""
+    /// The Dataview query the model wrote, once the local engine accepts it.
+    pub query: str = ""
+    pub count: u64 = 0
+    pub sample: Vec<str> = []
+    /// What was asked, kept for the one correction the model gets.
+    pub asked: str = ""
+    pub retried: bool = false
 }
 
 pub fn Assist.new() -> Assist { Assist {} }
@@ -57,4 +67,73 @@ pub fn clean_inline(old: str, reply: str) -> str {
     let tail = old.len()
     while tail > lead && old.byte(tail - 1) <= 32 { tail -= 1 }
     "${old[0..lead]}$text${old[tail..old.len()]}"
+}
+
+pub const QUERY_SYSTEM: str = "You write one query in the Dataview subset of a Markdown vault. Reply with only the query: no explanation and no code fences.\n\nShape: LIST, TABLE or TASK, then in this order FROM, WHERE, SORT, LIMIT, each optional.\nTABLE takes columns: TABLE col, col AS \"Name\". WITHOUT ID after LIST or TABLE drops the file column.\nFROM takes #tag, \"folder\" without a trailing slash, [[Note]] for notes linking to it, or outgoing([[Note]]), combined with and, or, and - to exclude.\nWHERE takes = != > < >= <= and or ! contains(a, b), date(today), date(2026-01-31) and date(today) - dur(7 days). Durations are only days or weeks.\nSORT key ASC or DESC, more keys after commas.\nThere is no GROUP BY, no FLATTEN and no other function.\nFields are property names in lower case with spaces as -, and file.name, file.path, file.folder, file.link, file.size, file.tags, file.etags, file.aliases, file.day, file.mtime, file.mday, file.ctime, file.cday, file.outlinks, file.inlinks. TASK queries also have completed, text, tags, due, line and path.\nText values go in double quotes. A task without a date matches due < date(...), so write due AND due < date(...).\nDo not add filters the user did not ask for."
+
+/// Property names and tags of the notes AI may see, most used first. No note text.
+pub fn vocabulary(ix: vault.index.Index, excluded: Vec<str>) -> (str, str) {
+    let keys: std.Map<str, u64> = std.Map.new()
+    let tags: std.Map<str, u64> = std.Map.new()
+    for i in 0..ix.len() {
+        let note = ix.notes[i]
+        if vault.settings.excluded(note.path, note.text, excluded) { continue }
+        for f in vault.scan.fields(note.text) { count(mut keys, std.text.lower(f.key).replace(" ", "-")) }
+        for t in note.tags { count(mut tags, "#$t") }
+    }
+    (most_used(keys, MAX_KEYS), most_used(tags, MAX_TAGS))
+}
+
+priv fn count(mut seen: std.Map<str, u64>, name: str) {
+    if name.is_empty() || name.len() > 64 { return }
+    let n = seen.get(name) ?? 0
+    seen.insert(name.clone(), n + 1)
+}
+
+priv fn most_used(seen: std.Map<str, u64>, limit: u64) -> str {
+    let all: Vec<(u64, str)> = []
+    seen.for_each { name, n => all.push((n, name.clone())) }
+    all.sort_by { a, b =>
+        let by = b.0.cmp(a.0)
+        if by is .Equal { a.1.cmp(b.1) } else { by }
+    }
+    let names: Vec<str> = []
+    for i in 0..std.num.min(all.len(), limit) { names.push(all[i].1.clone()) }
+    if names.is_empty() { "none" } else { std.text.join(names, ", ") }
+}
+
+pub fn query_prompt(request: str, today: str, keys: str, tags: str) -> str {
+    "Today is $today.\nProperty names in this vault: $keys\nTags in this vault: $tags\n\nRequest: $request"
+}
+
+/// The query inside a reply, without the fence some models put around it.
+pub fn clean_query(reply: str) -> str {
+    let text = reply.trim().clone()
+    if !text.contains("```") { return text }
+    let from = text.find("```") ?? 0
+    let head = std.bytes.find_byte(text, from, text.len(), '\n')
+    if head >= text.len() { return std.text.join(text.split("```"), "").trim().clone() }
+    let rest = text[head + 1..text.len()].clone()
+    let close = rest.find("```") ?? rest.len()
+    rest[0..close].trim().clone()
+}
+
+/// One line for each of the first rows, as the preview shows them.
+pub fn sample_rows(ix: vault.index.Index, q: vault.dql.Results) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..std.num.min(q.rows.len(), PREVIEW_ROWS) {
+        let r = q.rows[i]
+        let name = ix.notes[r.id.to_u64()].name.clone()
+        out.push(if !r.task.is_empty() {
+            let tick = if r.done { "[x]" } else { "[ ]" }
+            "$tick ${r.task}  \u{2014}  $name"
+        } else if r.cells.is_empty() { name } else { std.text.join(r.cells, "  \u{b7}  ") })
+    }
+    out
+}
+
+/// The block to type at a cursor with `before` on its left.
+pub fn query_block(before: str, query: str) -> str {
+    let lead = if before.is_empty() || before.ends_with("\n\n") { "" } else if before.ends_with("\n") { "\n" } else { "\n\n" }
+    "$lead```dataview\n$query\n```\n"
 }

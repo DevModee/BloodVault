@@ -2181,6 +2181,21 @@ priv fn card(th: Look, mut v: ui.View<vault.app.Msg>) -> ui.StyleId {
 
 priv fn over(st: ui.Style) -> ui.Style { ui.Style { overlay: true, blocks_input: false, ..st } }
 
+/// The query the model wrote, how much it finds here and the first rows.
+priv fn query_preview(th: Look, a: vault.assist.Assist, w: f32, mut v: ui.View<vault.app.Msg>) {
+    let n: u64 = 0
+    for line in a.query.lines() {
+        if n == 6 { break }
+        v.row("query${n}", ui.Box { w: .Fill, h: fixed(18.0), align: .Center }) { mut v => put(mut v, line, 0.0, 16.0, w, 13.0, vault.page.MONO, th.text) }
+        n += 1
+    }
+    let found = if a.count == 1 { "1 result" } else { "${a.count} results" }
+    v.row("count", ui.Box { w: .Fill, h: fixed(22.0), align: .Center }) { mut v => put(mut v, found, 0.0, 16.0, w, 13.0, 2, th.text) }
+    for k in 0..a.sample.len() {
+        v.row("sample${k}", ui.Box { w: .Fill, h: fixed(18.0), align: .Center }) { mut v => put(mut v, a.sample[k], 0.0, 16.0, w, 12.5, 0, th.muted) }
+    }
+}
+
 /// The card of a one-off AI helper. It says where the text goes before anything is sent.
 priv fn assist_card(th: Look, s: vault.app.State, tool: vault.assist.Tool, mut v: ui.View<vault.app.Msg>) {
     let w = std.num.min(s.w - 60.0, 560.0)
@@ -2206,6 +2221,22 @@ priv fn assist_card(th: Look, s: vault.app.State, tool: vault.assist.Tool, mut v
                             choice(th, mut v, "expand", "Expand", cw, 30.0, true, .InlineRun(.Expand))
                             choice(th, mut v, "translate", "Translate", cw, 30.0, true, .InlineRun(.Translate))
                             choice(th, mut v, "custom", "Custom", cw, 30.0, true, .InlineRun(.Custom))
+                        }
+                    }
+                }
+                .Query => {
+                    v.text("head", "Write a Dataview query", head)
+                    v.field("field", "What should it show? For example: open tasks due this week", a.field, ui.FieldSpec { w: .Fill, h: fixed(36.0), style: field }, { move text => .AssistField { text } })
+                    v.on_key(.Enter, ui.Mods {}, .QueryRun)
+                    v.on_key(.Escape, ui.Mods {}, .Escape)
+                    if !a.query.is_empty() { query_preview(th, a, w - 36.0, mut v) }
+                    if !a.busy {
+                        v.row("actions", ui.Box { w: .Fill, h: fixed(30.0), gap: 8.0 }) { mut v =>
+                            choice(th, mut v, "write", if a.query.is_empty() { "Write query" } else { "Rewrite" }, 110.0, 30.0, true, .QueryRun)
+                            if !a.query.is_empty() { choice(th, mut v, "insert", "Insert", 88.0, 30.0, true, .QueryInsert) }
+                        }
+                        v.row("sends", ui.Box { w: .Fill, h: fixed(18.0), align: .Center }) { mut v =>
+                            put(mut v, "Sends the request, the date, tags and property names. No note text.", 0.0, 15.0, w - 36.0, 12.0, 0, th.muted)
                         }
                     }
                 }
