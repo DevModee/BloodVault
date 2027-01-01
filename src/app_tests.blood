@@ -2082,3 +2082,45 @@ test "an inline reply is dropped when the text changed, was cut or the note is e
         assert s.assist.card is .None && s.chat.once_request().is_empty()
     }
 }
+
+test "a Dataview query is previewed on this computer, corrected once and inserted on request" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "---\nowner: Jo\n---\nprivate words #work\n")?
+        put(root, "B.md", "start\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        s.ai = vault.settings.Settings { provider: .Some(.Ollama), ollama_model: "m" }
+        send(mut s, .Idle)
+        send(mut s, .Open { path: "B.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        s.tabs[s.active].buf.place(s.tabs[s.active].buf.text.len(), false)
+
+        send(mut s, .QueryOpen)
+        send(mut s, .AssistField("notes about work"))
+        send(mut s, .QueryRun)
+        let sent = s.chat.once_request()
+        assert sent.contains("#work") && sent.contains("owner") && !sent.contains("private words") && !sent.contains("Jo")
+
+        answer(mut s, "LIST GROUP BY file.folder", "stop")
+        assert s.assist.busy && s.chat.once_request().contains("That query failed")
+        answer(mut s, "```dataview\nLIST FROM #work\n```", "stop")
+        assert s.assist.query == "LIST FROM #work" && s.assist.count == 1 && s.assist.sample.len() == 1
+        assert get(root, "B.md")? == "start\n" && s.tabs[s.active].buf.text == "start\n"
+
+        send(mut s, .QueryInsert)
+        assert s.assist.card is .None
+        assert s.tabs[s.active].buf.text == "start\n\n```dataview\nLIST FROM #work\n```\n"
+        send(mut s, .Edit(.Undo))
+        assert s.tabs[s.active].buf.text == "start\n"
+
+        send(mut s, .QueryOpen)
+        send(mut s, .AssistField("x"))
+        send(mut s, .QueryRun)
+        answer(mut s, "nonsense", "stop")
+        answer(mut s, "nonsense", "stop")
+        assert !s.assist.busy && s.assist.error.contains("could not write") && s.assist.query.is_empty()
+    }
+}
