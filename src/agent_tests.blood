@@ -253,8 +253,16 @@ test "ask lines list refs, sent notes and tokens" {
     }
 }
 
+/// The fake server waits on purpose: replies have to arrive in separate pieces.
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+priv fn request_of(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    read_request(conn) catch { std.sys.IoError { .. } => "request not read" }
+}
+
+/// A reader that hung up early is part of some cases, so a failed send is not an error here.
 priv fn send_some(conn: std.os.Fd, data: [u8]) needs { std.sys.Net } {
-    let _ = std.sys.Net.send(conn, data) catch { std.sys.IoError { .. } => {} }
+    let _ = try std.sys.Net.send(conn, data)
 }
 
 priv fn content_length(head: str) -> u64 {
@@ -305,21 +313,21 @@ test "ask panel runs tools, streams text and reports usage over one request at a
                 let l: std.os.Fd = std.os.from_raw(raw)
                 defer std.sys.Net.close_quiet(move l)
                 let c1: std.os.Fd = std.sys.Net.accept(l)?
-                let first = read_request(c1) catch { std.sys.IoError { .. } => "" }
+                let first = request_of(c1)
                 let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_note\",\"arguments\":\"{\\\"path\\\":\\\"Garden.md\\\"}\"}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
                 send_some(c1, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${t1.len()}\r\nConnection: close\r\n\r\n")
                 send_some(c1, t1)
                 std.sys.Net.close_quiet(move c1)
 
                 let c2: std.os.Fd = std.sys.Net.accept(l)?
-                let second = read_request(c2) catch { std.sys.IoError { .. } => "" }
+                let second = request_of(c2)
                 let a1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Las plantas son \"}}]}\n\n"
                 let a2 = "data: {\"choices\":[{\"delta\":{\"content\":\"[[Garden.md]]\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":5}}\n\n"
                 let a3 = "data: [DONE]\n\n"
                 let total = a1.len() + a2.len() + a3.len()
                 send_some(c2, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $total\r\nConnection: close\r\n\r\n")
                 send_some(c2, a1)
-                std.time.sleep(std.time.millis(300))
+                nap(300)
                 send_some(c2, a2)
                 send_some(c2, a3)
                 std.sys.Net.close_quiet(move c2)
@@ -344,7 +352,7 @@ test "ask panel runs tools, streams text and reports usage over one request at a
             while p.ai_waiting && guard < 2000 {
                 let _ = p.poll_ai(ix, on)
                 if p.ask.turns.len() == 1 && p.ask.turns[0].answer == "Las plantas son " && p.ai_waiting { saw_partial = true }
-                std.time.sleep(std.time.millis(5))
+                nap(5)
                 guard += 1
             }
             assert !p.ai_waiting && !p.busy()
@@ -355,7 +363,7 @@ test "ask panel runs tools, streams text and reports usage over one request at a
             assert p.ask.turns[0].prompt_tokens == 20 && p.ask.turns[0].completion_tokens == 5
             assert p.ask.turns[0].sent.contains("Garden.md") && p.ask.read.contains("Garden.md")
             assert p.ask.error.is_empty() && p.ask.draft.is_empty() && !p.busy()
-            let joined = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+            let joined = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "server failed" }
             let split = std.text.find(joined, "\n---\n") ?? 0
             req1 = joined[0..split].clone()
             req2 = joined[split + 5..joined.len()].clone()
@@ -387,11 +395,11 @@ test "ask retries a busy service once before text and reports errors without raw
                 let l: std.os.Fd = std.os.from_raw(raw)
                 defer std.sys.Net.close_quiet(move l)
                 let c1: std.os.Fd = std.sys.Net.accept(l)?
-                let _ = read_request(c1) catch { std.sys.IoError { .. } => "" }
+                let _ = request_of(c1)
                 send_some(c1, "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nContent-Length: 7\r\nConnection: close\r\n\r\nbusy!!!")
                 std.sys.Net.close_quiet(move c1)
                 let c2: std.os.Fd = std.sys.Net.accept(l)?
-                let _ = read_request(c2) catch { std.sys.IoError { .. } => "" }
+                let _ = request_of(c2)
                 let ok = "data: {\"choices\":[{\"delta\":{\"content\":\"Listo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
                 send_some(c2, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${ok.len()}\r\nConnection: close\r\n\r\n")
                 send_some(c2, ok)
@@ -407,12 +415,12 @@ test "ask retries a busy service once before text and reports errors without raw
             let guard: u64 = 0
             while p.ai_waiting && guard < 2000 {
                 let _ = p.poll_ai(ix, on)
-                std.time.sleep(std.time.millis(5))
+                nap(5)
                 guard += 1
             }
             assert !p.ai_waiting && p.ask.turns.len() == 1
             assert p.ask.turns[0].answer == "Listo" && p.ask.error.is_empty()
-            let done = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+            let done = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "server failed" }
             count = done.len()
             assert count == 1 && done == "2"
 

@@ -1814,11 +1814,8 @@ priv fn chat(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
 priv fn destination(p: Option<vault.ai.Provider>) -> str {
     match p {
         .None => "No provider chosen"
-        .Some(.Ollama) => "Stays on this computer"
-        .Some(.Bf16) => "Sends to bf16.ai"
-        .Some(.OpenAI) => "Sends to OpenAI"
-        .Some(.Grok) => "Sends to xAI"
-        .Some(.Hermes) => "Stays on this computer"
+        .Some(provider) => if !provider.remote() { "Stays on this computer" }
+            else if provider is .Grok { "Sends to xAI" } else { "Sends to ${provider.name()}" }
     }
 }
 
@@ -1868,7 +1865,7 @@ priv fn ai_settings(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>)
                         }
                         .Key => if s.ai.provider is .Some(provider) {
                             let info = s.keys.get(provider)
-                            if std.os.linux() {
+                            if !vault.keys.store_available() {
                                 let label = fit(mut v, "Set ${vault.keys.env_name(provider)}", inner - 58.0, 12.0, 1)
                                 put(mut v, label, 10.0, mid, inner - 58.0, 12.0, 1, th.text)
                                 v.space()

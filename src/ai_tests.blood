@@ -187,14 +187,22 @@ priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.s
     }
 }
 
+/// The fake server waits on purpose: replies have to arrive in separate pieces.
+priv fn nap(ms: i64) needs { std.sys.Clock } { std.time.sleep(std.time.millis(ms)) }
+
+priv fn request_of(conn: std.os.Fd) -> str needs { std.sys.Net } {
+    read_request(conn) catch { std.sys.IoError { .. } => "request not read" }
+}
+
+/// A reader that hung up early is part of some cases, so a failed send is not an error here.
 priv fn send_some(conn: std.os.Fd, data: [u8]) needs { std.sys.Net } {
-    let _ = std.sys.Net.send(conn, data) catch { std.sys.IoError { .. } => {} }
+    let _ = try std.sys.Net.send(conn, data)
 }
 
 priv fn wait_done() -> i32 needs { vault.ai.Transport, std.sys.Clock } {
     let code = vault.ai.Transport.status()
     while code == 0 {
-        std.time.sleep(std.time.millis(5))
+        nap(5)
         code = vault.ai.Transport.status()
     }
     code
@@ -218,14 +226,14 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let req = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let req = request_of(conn)
                     let p1 = "data: {\"choices\":[{\"delta\":{\"content\":\"Hola \"}}]}\n\n"
                     let p2 = "data: {\"choices\":[{\"delta\":{\"content\":\"mundo\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2}}\n\n"
                     let p3 = "data: [DONE]\n\n"
                     let total = p1.len() + p2.len() + p3.len()
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $total\r\nConnection: close\r\n\r\n")
                     send_some(conn, p1)
-                    std.time.sleep(std.time.millis(500))
+                    nap(500)
                     send_some(conn, p2)
                     send_some(conn, p3)
                     std.sys.Net.close_quiet(move conn)
@@ -259,14 +267,14 @@ test "transport streams, lists models, reports errors and cancels stops" {
                         assert code == 200
                         break
                     }
-                    std.time.sleep(std.time.millis(5))
+                    nap(5)
                 }
                 stream.flush()
                 assert saw_partial
                 assert done_ms - first_ms >= 200
                 assert stream.text == "Hola mundo" && stream.done && !stream.bad && stream.finish == "stop"
                 assert stream.usage.prompt == 3 && stream.usage.completion == 2
-                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "server failed" }
                 assert req.contains("POST /v1/chat/completions")
                 assert req.contains("Authorization: Bearer test-key")
                 assert req.contains("\"model\":\"m\"") && req.contains("\"stream\":true")
@@ -282,7 +290,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let req = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let req = request_of(conn)
                     let payload = "{\"data\":[{\"id\":\"model-a\"},{\"id\":\"model-b\"}]}"
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${payload.len()}\r\nConnection: close\r\n\r\n")
                     send_some(conn, payload)
@@ -301,7 +309,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                 let text = std.text.from_utf8_lossy(bytes[0..n])
                 let ids: Vec<str> = vault.ai.parse_models(text) catch { std.json.Bad { .. } => [] }
                 assert ids.len() == 2 && ids[0] == "model-a" && ids[1] == "model-b"
-                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "server failed" }
                 assert req.starts_with("GET /v1/models HTTP/1.1")
                 assert req.contains("Authorization: Bearer test-key")
             }
@@ -318,7 +326,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let i: u64 = 0
                     while i < 3 {
                         let conn: std.os.Fd = std.sys.Net.accept(l)?
-                        let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                        let _ = request_of(conn)
                         let status: i32 = if i == 0 { 402 } else if i == 1 { 429 } else { 529 }
                         send_some(conn, "HTTP/1.1 $status X\r\nContent-Type: application/json\r\nContent-Length: 12\r\nConnection: close\r\n\r\nsecret body!")
                         std.sys.Net.close_quiet(move conn)
@@ -351,7 +359,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let _ = request_of(conn)
                     let big = "x".repeat(524300)
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 524300\r\nConnection: close\r\n\r\n")
                     send_some(conn, big)
@@ -381,7 +389,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let _ = request_of(conn)
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: {\"x\":1}\n\n")
                     std.sys.Net.close_quiet(move conn)
                     "ok"
@@ -410,13 +418,13 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let _ = request_of(conn)
                     let p1 = "data: {\"choices\":[{\"delta\":{\"content\":\"parcial\"}}]}\n\n"
                     let p2 = "data: {\"choices\":[{\"delta\":{\"content\":\"tarde\"}}]}\n\n"
                     let total = p1.len() + p2.len()
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: $total\r\nConnection: close\r\n\r\n")
                     send_some(conn, p1)
-                    std.time.sleep(std.time.millis(1500))
+                    nap(1500)
                     send_some(conn, p2)
                     std.sys.Net.close_quiet(move conn)
                     "ok"
@@ -449,11 +457,11 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let _ = request_of(conn)
                     let p1 = "data: {\"choices\":[{\"delta\":{\"content\":\"tramo\"}}]}\n\n"
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 9999\r\nConnection: close\r\n\r\n")
                     send_some(conn, p1)
-                    std.time.sleep(std.time.millis(600))
+                    nap(600)
                     std.sys.Net.close_quiet(move conn)
                     "ok"
                 }
@@ -462,7 +470,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let buf = std.bytes.Bytes.zeroed(4096)
                     let out: [u8] = buf.slice_mut(0u64, 4096u64)
                     got = vault.ai.Transport.read(mut out, 0u64)
-                    if got == 0 { std.time.sleep(std.time.millis(5)) }
+                    if got == 0 { nap(5) }
                 }
                 assert vault.ai.Transport.status() == 0
                 let t = std.time.Timer.start()
@@ -483,7 +491,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let _ = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let _ = request_of(conn)
                     let p = "data: {\"choices\":[{\"delta\":{\"content\":\"listo\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${p.len()}\r\nConnection: close\r\n\r\n")
                     send_some(conn, p)
@@ -514,7 +522,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                     let l: std.os.Fd = std.os.from_raw(raw)
                     defer std.sys.Net.close_quiet(move l)
                     let conn: std.os.Fd = std.sys.Net.accept(l)?
-                    let req = read_request(conn) catch { std.sys.IoError { .. } => "" }
+                    let req = request_of(conn)
                     let p = "data: {\"choices\":[{\"delta\":{\"content\":\"local\"}}]}\n\ndata: [DONE]\n\n"
                     send_some(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${p.len()}\r\nConnection: close\r\n\r\n")
                     send_some(conn, p)
@@ -533,7 +541,7 @@ test "transport streams, lists models, reports errors and cancels stops" {
                 s.feed(bytes[0..n])
                 s.flush()
                 assert s.text == "local"
-                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "" }
+                let req = std.tasks.Task.join(move server) catch { std.sys.IoError { .. } => "server failed" }
                 assert req.contains("POST /v1/chat/completions") && !req.contains("Authorization")
             }
         }
