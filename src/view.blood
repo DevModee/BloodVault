@@ -202,6 +202,7 @@ pub fn draw(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         }
         if s.suggest is .Some(g) { suggestions(th, s, g, mut v) }
         if s.month is .Some(day) { calendar(th, s, day, mut v) }
+        if s.assist.card is .Some(tool) { assist_card(th, s, tool, mut v) }
         if s.palette is .Some(_) { palette(th, s, mut v) }
         if !(s.dialog is .None) { dialog(th, s, mut v) }
         if s.zoomed is .Some(slot) { zoom(th, s, slot, mut v) }
@@ -257,6 +258,7 @@ priv fn keys(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.key(.Char('\\'), ctrl, .ToggleSide)
     v.key(.Char('g'), ctrl, .ToggleGraph)
     v.key(.Char('j'), both, .ToggleChat)
+    v.key(.Char('e'), both, .InlineOpen)
     // An inline change is a yes or no question.
     if s.review.shown && s.review.origin == .Inline && s.review.pending() > 0 { v.key(.Enter, none, .ReviewAcceptAll) }
     if !s.tabs.is_empty() && s.tabs[s.active].canvas is .Some(_) && s.palette is .None && s.dialog is .None {
@@ -2178,6 +2180,47 @@ priv fn card(th: Look, mut v: ui.View<vault.app.Msg>) -> ui.StyleId {
 }
 
 priv fn over(st: ui.Style) -> ui.Style { ui.Style { overlay: true, blocks_input: false, ..st } }
+
+/// The card of a one-off AI helper. It says where the text goes before anything is sent.
+priv fn assist_card(th: Look, s: vault.app.State, tool: vault.assist.Tool, mut v: ui.View<vault.app.Msg>) {
+    let w = std.num.min(s.w - 60.0, 560.0)
+    let back = scrim(mut v)
+    let a = s.assist
+    v.col("assist", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 110.0 }, style: back }) { mut v =>
+        let style = card(th, mut v)
+        v.col("card", ui.Box { w: fixed(w), h: .Hug, pad: ui.Insets.xy(18.0, 16.0), gap: 10.0, style }) { mut v =>
+            let head = v.style(ui.Style { overlay: true, font: ui.Font.sized(15.0, 2), color: .Some(rgb(th.text)) })
+            let red = v.style(ui.Style { overlay: true, font: ui.Font.sized(12.5, 0), color: .Some(rgb(th.link)) })
+            let field = v.style(ui.Style { overlay: true, bg: .Some(rgb(th.page)), ..field_style(th) })
+            match tool {
+                .Inline => {
+                    v.text("head", "Edit the selection", head)
+                    v.field("field", "Language to translate into, or what to change", a.field, ui.FieldSpec { w: .Fill, h: fixed(36.0), style: field }, { move text => .AssistField { text } })
+                    v.on_key(.Enter, ui.Mods {}, .InlineRun(.Custom))
+                    v.on_key(.Escape, ui.Mods {}, .Escape)
+                    if !a.busy {
+                        let cw = (w - 36.0 - 32.0) / 5.0
+                        v.row("actions", ui.Box { w: .Fill, h: fixed(30.0), gap: 8.0 }) { mut v =>
+                            choice(th, mut v, "fix", "Fix spelling", cw, 30.0, true, .InlineRun(.Fix))
+                            choice(th, mut v, "shorten", "Shorten", cw, 30.0, true, .InlineRun(.Shorten))
+                            choice(th, mut v, "expand", "Expand", cw, 30.0, true, .InlineRun(.Expand))
+                            choice(th, mut v, "translate", "Translate", cw, 30.0, true, .InlineRun(.Translate))
+                            choice(th, mut v, "custom", "Custom", cw, 30.0, true, .InlineRun(.Custom))
+                        }
+                    }
+                }
+            }
+            if !a.error.is_empty() { v.text("error", a.error, red) }
+            v.row("foot", ui.Box { w: .Fill, h: fixed(30.0), align: .Center, justify: .End, gap: 8.0 }) { mut v =>
+                let where_to = if a.busy { "Waiting for the model\u{2026}" } else { destination(s.ai.provider) }
+                put(mut v, where_to, 0.0, 15.0, w - 140.0, 12.5, 0, th.muted)
+                choice(th, mut v, "cancel-assist", if a.busy { "Stop" } else { "Cancel" }, 72.0, 28.0, true, .AssistClose)
+            }
+        }
+        v.on_click(.Idle)
+    }
+    v.on_click(.AssistClose)
+}
 
 priv fn palette(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     let w = std.num.min(s.w - 60.0, 640.0)

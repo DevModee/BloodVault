@@ -20,6 +20,14 @@ pub struct Thread {
 @derive(Copy, Eq, Show)
 pub enum Mode { Ask, Agent, Chat }
 
+/// A finished one-off request.
+pub struct Reply {
+    pub code: i32 = 0
+    pub text: str = ""
+    pub finish: str = ""
+    pub provider: vault.ai.Provider = .Bf16
+}
+
 pub struct Panel {
     pub open: bool = false
     pub mode: Mode = .Chat
@@ -56,6 +64,15 @@ pub struct Panel {
     priv ai_got_text: bool = false
     priv ai_stream: vault.ai.Stream = vault.ai.Stream.new()
     priv ai_offset: u64 = 0
+    /// A request outside the conversation: an inline edit, a query or link suggestions.
+    pub once_waiting: bool = false
+    priv once_queued: bool = false
+    priv once_provider: vault.ai.Provider = .Bf16
+    priv once_body: str = ""
+    priv once_retried: bool = false
+    priv once_stream: vault.ai.Stream = vault.ai.Stream.new()
+    priv once_offset: u64 = 0
+    priv once_reply: Option<Reply> = .None
 }
 
 pub fn Panel.new() -> Panel { Panel {} }
@@ -69,11 +86,85 @@ pub fn Panel.clear(mut p: Panel) {
 }
 
 pub fn Panel.reset(mut p: Panel) {
-    p = Panel { discard: p.waiting || p.discard || p.loading_models || p.queued_models || p.ai_waiting || p.ai_queued }
+    p = Panel { discard: p.busy() || p.discard, ai_port: p.ai_port }
 }
 
 /// One request at a time: chat, questions and the model list share the transport.
-pub fn Panel.busy(p: Panel) -> bool { p.waiting || p.loading_models || p.queued_models || p.ai_waiting || p.ai_queued }
+pub fn Panel.busy(p: Panel) -> bool { p.waiting || p.loading_models || p.queued_models || p.ai_waiting || p.ai_queued || p.once_waiting }
+
+/// Queues a one-off request. The body never holds the key.
+pub fn Panel.ask_once(mut p: Panel, provider: vault.ai.Provider, body: str) -> bool {
+    if p.busy() { return false }
+    p.once_provider = provider
+    p.once_body = body.clone()
+    p.once_retried = false
+    p.once_stream = vault.ai.Stream.new()
+    p.once_offset = 0
+    p.once_reply = .None
+    p.once_waiting = true
+    p.once_queued = true
+    true
+}
+
+/// The request waiting to be sent, for checking what would leave the computer.
+pub fn Panel.once_request(p: Panel) -> str { if p.once_waiting { p.once_body.clone() } else { "" } }
+
+pub fn Panel.cancel_once(mut p: Panel) {
+    if !p.once_waiting { return }
+    p.once_waiting = false
+    p.once_queued = false
+    p.once_body = ""
+    p.discard = true
+}
+
+/// Response bytes as they arrive.
+pub fn Panel.feed_once(mut p: Panel, bytes: [u8]) { if p.once_waiting { p.once_stream.feed(bytes) } }
+
+/// The request ended with `code`. A busy service is asked once more before any text arrived.
+pub fn Panel.finish_once(mut p: Panel, code: i32) {
+    if !p.once_waiting { return }
+    p.once_stream.flush()
+    let text = p.once_stream.text.clone()
+    if code != 200 && vault.ai.retryable(code, !text.is_empty(), p.once_retried) {
+        p.once_retried = true
+        p.once_queued = true
+        p.once_stream = vault.ai.Stream.new()
+        p.once_offset = 0
+        return
+    }
+    p.once_reply = .Some(Reply { code, text, finish: p.once_stream.finish.clone(), provider: p.once_provider })
+    p.once_waiting = false
+    p.once_queued = false
+    p.once_body = ""
+}
+
+pub fn Panel.take_reply(mut p: Panel) -> Option<Reply> { std.mem.replace(mut p.once_reply, .None) }
+
+priv fn Panel.fail_once(mut p: Panel, message: str) {
+    p.once_reply = .Some(Reply { code: 0, text: message.clone(), provider: p.once_provider })
+    p.once_waiting = false
+    p.once_queued = false
+    p.once_body = ""
+}
+
+priv fn Panel.begin_once(mut p: Panel) needs { std.sys.Env, ui.desktop.CredentialHost, vault.ai.Transport } {
+    p.once_queued = false
+    let provider = p.once_provider
+    let key_text = ""
+    if provider.uses_key() {
+        let found = vault.keys.read(provider) catch { e => {
+            p.fail_once(vault.keys.read_error(e))
+            return
+        } }
+        if found is .None {
+            p.fail_once(vault.keys.absent_text(provider))
+            return
+        }
+        key_text = found ?? ""
+    }
+    let code = vault.ai.Transport.start(provider.dest(), p.ai_port, vault.ai.IDLE_MS, std.bytes.of_str(key_text).view_of(), std.bytes.of_str(p.once_body).view_of())
+    if code != 0 { p.finish_once(code) }
+}
 
 pub fn Panel.set_mode(mut p: Panel, mode: Mode) { p.mode = mode }
 
@@ -341,7 +432,7 @@ priv fn Panel.begin_ai(mut p: Panel, ix: vault.index.Index, vault_ai: vault.sett
         }
         key_text = found ?? ""
     }
-    let body = p.ask.request(p.ai_model.clone())
+    let body = p.ask.request(p.ai_model.clone(), provider.limit_field())
     if body.len() > vault.agent.MAX_BODY_BYTES {
         p.fail_ai("Conversation over 256 KiB. Start a new chat.")
         return
@@ -557,6 +648,22 @@ pub fn Panel.poll(mut p: Panel) -> bool needs { std.sys.Env, ui.desktop.Credenti
         let n = vault.ai.Transport.read(mut out, 0u64)
         let bytes = buf.into_vec()
         p.finish(code, std.text.from_utf8_lossy(bytes[0..n]))
+        return true
+    }
+    if p.once_waiting {
+        if p.once_queued { p.begin_once(); return true }
+        let code = vault.ai.Transport.status()
+        let buf = std.bytes.Bytes.zeroed(65536)
+        let out: [u8] = buf.slice_mut(0u64, 65536u64)
+        let n = vault.ai.Transport.read(mut out, p.once_offset)
+        let bytes = buf.into_vec()
+        if n > 0 {
+            p.once_offset += n
+            p.feed_once(bytes[0..n])
+        }
+        if code == 0 { return n > 0 }
+        vault.ai.Transport.drop()
+        p.finish_once(code)
         return true
     }
     if p.loading_models {

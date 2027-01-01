@@ -119,6 +119,10 @@ pub enum Msg {
     ReviewRejectAll
     ReviewUndo
     ReviewRetry
+    InlineOpen
+    InlineRun { action: vault.assist.Action }
+    AssistField { text: str }
+    AssistClose
     AiExcludedDraft { text: str }
     AiExcludeAdd
     AiExcludeRemove { path: str }
@@ -389,6 +393,8 @@ pub struct State {
     pub ai: vault.settings.Settings = vault.settings.Settings {}
     pub ai_vault: vault.settings.VaultAi = vault.settings.VaultAi {}
     pub keys: vault.keys.Status = vault.keys.Status.empty()
+    /// The card of a one-off AI helper.
+    pub assist: vault.assist.Assist = vault.assist.Assist.new()
     /// Changes the AI proposed and the last batch written.
     pub review: vault.changes.Review = vault.changes.Review.new()
     pub opened: std.Set<str> = std.Set.new()
@@ -944,6 +950,7 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     if same { return }
     s.chat.reset()
     s.review = vault.changes.Review.new()
+    s.assist = vault.assist.Assist.new()
     s.root = root.clone()
     s.tabs.clear()
     s.places.clear()
@@ -1143,6 +1150,104 @@ pub fn State.review_cols(s: State) -> u64 { (std.num.max(s.panes().body - 80.0, 
 /// The settings screen takes the place of the conversation, attachment and compose rows.
 pub fn State.settings_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 84.0) }
 
+priv fn State.close_assist(mut s: State) {
+    if s.assist.busy { s.chat.cancel_once() }
+    s.assist = vault.assist.Assist.new()
+}
+
+/// Opens the card for editing the selection, or says why it cannot.
+priv fn State.open_inline(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.dialog is .None) || s.tabs.is_empty() || s.tabs[s.active].canvas is .Some(_) { return }
+    let i = s.active
+    if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
+    if s.tabs[i].mode == .Read || !s.tabs[i].buf.has_selection() { s.say("Edit the note and select the text first", true); return }
+    let (at, end) = s.tabs[i].buf.selection()
+    if end - at > vault.assist.MAX_SELECTION_BYTES { s.say("Select less than 32 KiB", true); return }
+    let path = s.tabs[i].path.clone()
+    if vault.settings.excluded(path, s.tabs[i].buf.text, s.ai_vault.excluded) { s.say("This note is excluded from AI.", true); return }
+    if !s.ready_for_ai() { return }
+    s.palette = .None
+    s.review.shown = false
+    s.assist = vault.assist.Assist { card: .Some(.Inline), path, at, old: s.tabs[i].buf.selected() }
+    cmds.focus(assist_id())
+}
+
+/// True when a request can be made. Otherwise says why and shows the settings.
+priv fn State.ready_for_ai(mut s: State) -> bool {
+    if s.ai.provider is .None {
+        s.say("Choose a provider in AI settings", true)
+        s.chat.open = true
+        if !s.chat.settings { s.chat.toggle_settings() }
+        return false
+    }
+    let provider = s.ai.provider ?? return false
+    if s.ai.model(provider).trim().is_empty() {
+        s.say("Choose a model in AI settings", true)
+        s.chat.open = true
+        if !s.chat.settings { s.chat.toggle_settings() }
+        return false
+    }
+    if s.chat.busy() { s.say("Wait for the current AI request to finish", true); return false }
+    true
+}
+
+/// Sends one system message and one user message to the chosen provider.
+priv fn State.send_once(mut s: State, system: str, user: str, limit: u64) {
+    let provider = s.ai.provider ?? return
+    let messages: Vec<vault.ai.ChatMessage> = [
+        vault.ai.ChatMessage { role: "system", content: system.clone() },
+        vault.ai.ChatMessage { role: "user", content: user.clone() },
+    ]
+    let body = vault.ai.request_body(s.ai.model(provider), messages, "", true, limit, provider.limit_field())
+    if body.len() > vault.agent.MAX_BODY_BYTES { s.assist.error = "That is too much text for one request."; return }
+    if !s.chat.ask_once(provider, body) { s.assist.error = "Wait for the current AI request to finish."; return }
+    s.assist.error = ""
+    s.assist.busy = true
+}
+
+priv fn State.run_inline(mut s: State, action: vault.assist.Action) {
+    if !(s.assist.card == .Some(.Inline)) || s.assist.busy { return }
+    let what = vault.assist.instruction(action, s.assist.field) ?? { s.assist.error = "Write what to change first."; return }
+    if what.len() > vault.assist.MAX_INSTRUCTION_BYTES { s.assist.error = "Keep the instruction under 1 KiB."; return }
+    let prompt = vault.assist.inline_prompt(what, s.assist.old)
+    s.send_once(vault.assist.INLINE_SYSTEM, prompt, vault.assist.output_limit(s.assist.old.len()))
+}
+
+/// Takes the reply of a one-off request, if one arrived.
+pub fn State.take_assist(mut s: State) -> bool {
+    let reply = match s.chat.take_reply() { .Some(r) => r, .None => return false }
+    if !s.assist.busy { return false }
+    s.assist.busy = false
+    if reply.code == 0 { s.assist.error = reply.text.clone(); return true }
+    if reply.code != 200 { s.assist.error = vault.ai.error_text(reply.code, reply.provider); return true }
+    if reply.finish == "length" { s.assist.error = "The reply was cut off. Select less text."; return true }
+    if reply.text.trim().is_empty() { s.assist.error = "No text in the reply."; return true }
+    if s.assist.card == .Some(.Inline) { s.inline_reply(reply.text.clone()) }
+    true
+}
+
+/// Turns the reply into a change for review, if the selection is still there.
+priv fn State.inline_reply(mut s: State, text: str) {
+    let path = s.assist.path.clone()
+    let at = s.assist.at
+    let old = s.assist.old.clone()
+    let i = match s.tab_of(path) { .Some(i) => i, .None => { s.assist.error = "The note was closed. Nothing was applied."; return } }
+    let now = s.tabs[i].buf.text.clone()
+    let end = at + old.len()
+    if end > now.len() || !now.is_char_boundary(at) || !now.is_char_boundary(end) || now[at..end] != old {
+        s.assist.error = "The text changed while waiting. Nothing was applied."
+        return
+    }
+    let new = vault.assist.clean_inline(old, text)
+    if new == old { s.assist.error = "Nothing to change."; return }
+    let item = vault.changes.Item.inline(path, now, at, old, new)
+    let missing = vault.changes.lost(old, new)
+    if !missing.is_empty() { item.warning = "Missing from the new text: ${std.text.join(missing, "  ")}" }
+    s.assist = vault.assist.Assist.new()
+    s.front(i)
+    s.review.propose([move item], .Inline, "")
+}
+
 /// Puts the request behind the review back where it was written.
 priv fn State.ask_again(mut s: State) {
     s.review.shown = false
@@ -1160,6 +1265,7 @@ priv fn center_id() -> ui.Id { ui.key("root").child("frame").child("main").child
 priv fn editor_id() -> ui.Id { center_id().child("panes").child("editor") }
 priv fn find_id() -> ui.Id { center_id().child("find").child("text") }
 priv fn query_id() -> ui.Id { ui.key("root").child("palette").child("card").child("query") }
+priv fn assist_id() -> ui.Id { ui.key("root").child("assist").child("card").child("field") }
 priv fn name_id() -> ui.Id { ui.key("root").child("dialog").child("card").child("name") }
 
 /// Follows link `at` of the note on screen.
@@ -1533,6 +1639,7 @@ priv fn State.follow_editor(mut s: State) {
 }
 
 priv fn State.leave_overlay(mut s: State) -> bool {
+    if s.assist.card is .Some(_) { s.close_assist(); return true }
     if s.month is .Some(_) { s.month = .None; return true }
     if s.zoomed is .Some(_) { s.zoomed = .None; return true }
     if s.suggest is .Some(_) { s.suggest = .None; return true }
@@ -1735,6 +1842,10 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReviewRejectAll => s.review.reject_all()
         .ReviewUndo => if !s.chat.busy() { s.jobs.push(.UndoChanges) }
         .ReviewRetry => s.ask_again()
+        .InlineOpen => s.open_inline(mut cmds)
+        .InlineRun(action) => s.run_inline(action)
+        .AssistField(text) => if !s.assist.busy { s.assist.field = text.clone(); s.assist.error = "" }
+        .AssistClose => { s.close_assist(); s.focus_editor(mut cmds) }
         .AiVaultRead(read) => if s.ai_vault.read != read {
             s.ai_vault.read = read
             s.jobs.push(.AiVault)
@@ -2057,6 +2168,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("task", "Check or uncheck the task", "Ctrl+L"))
         out.push(("template", "Insert a template", "Ctrl+Shift+I"))
         out.push(("find", "Find in this note", "Ctrl+F"))
+        out.push(("inline", "AI: edit the selection", "Ctrl+Shift+E"))
         out.push(("replace", "Find and replace", "Ctrl+H"))
         out.push(("rename", "Rename or move this note", "F2"))
         out.push(("delete", "Delete this note", ""))
@@ -2086,6 +2198,7 @@ priv fn command_msg(id: str) -> Msg {
         "chat" => .ToggleChat
         "ai-settings" => .ChatSettings
         "review" => .ReviewOpen
+        "inline" => .InlineOpen
         "mode" => .ToggleMode
         "split" => .SetMode(.Split)
         "task" => .ToggleTask
