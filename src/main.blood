@@ -72,6 +72,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
     // Wake now and then for the memory figure.
     r.set_idle_wait_ms(2000)
     let s = vault.app.State.new()
+    s.version = VERSION
     vault.work.load_ai(mut s)
     if vault.work.window_size_kept() is .Some((w, h)) { s.w = w; s.h = h }
     s.light = vault.work.light_kept()

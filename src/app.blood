@@ -190,6 +190,11 @@ pub enum Msg {
     ReplaceAll
     ToggleTheme
     ToggleScripts
+    /// Show or hide the settings.
+    Settings
+    /// Leave the settings for the ones of the AI.
+    SettingsAi
+    TogglePlugin { id: str }
     Star { reply: StarReply }
     /// The mouse went over text, a link or something else.
     Pointer { shape: u8 }
@@ -273,6 +278,7 @@ pub enum Job {
 
 pub enum Dialog {
     None
+    Settings
     /// Unsaved text in tab `path`, or in several tabs when the window is closing.
     Unsaved { path: Option<str> }
     /// `path` changed on disk since it was opened.
@@ -465,6 +471,8 @@ pub struct State {
     priv options: Vec<Action> = []
     priv menu_path: str = ""
     pub plugins: Vec<vault.plugins.Plugin> = []
+    /// Shown in the settings.
+    pub version: str = ""
     /// Open while a `[[` link is being typed.
     pub suggest: Option<vault.suggest.Suggest> = .None
     /// Picture files of the vault.
@@ -1783,6 +1791,18 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ReplaceAll => s.replace_all()
         .ToggleScripts => s.jobs.push(.Toggle(vault.scripts.SWITCH.clone()))
         .ToggleTheme => { s.light = !s.light; s.jobs.push(.Theme) }
+        .TogglePlugin(id) => s.jobs.push(.Toggle(id))
+        .Settings => if s.dialog is .Settings { s.dialog = .None; s.focus_editor(mut cmds) } else if s.dialog is .None {
+            s.palette = .None
+            s.month = .None
+            s.dialog = .Settings
+        }
+        .SettingsAi => if !s.root.is_empty() {
+            s.dialog = .None
+            s.grab = false
+            s.chat.open = true
+            if !s.chat.settings { s.chat.toggle_settings() }
+        }
         .Star(reply) => {
             s.star = false
             s.jobs.push(.Star(reply))
@@ -2066,6 +2086,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         ("graph", "Show the graph", "Ctrl+G"),
         ("chat", "Show or hide chat with Hermes or Grok", "Ctrl+Shift+J"),
         ("ai-settings", "AI settings", ""),
+        ("settings", "Settings", "Ctrl+,"),
     ]
     if !s.tabs.is_empty() {
         out.push(("history", "Recover a previous version of this note", ""))
@@ -2104,7 +2125,8 @@ priv fn command_msg(id: str) -> Msg {
         "tasks" => .ToggleTasks
         "graph" => .ToggleGraph
         "chat" => .ToggleChat
-        "ai-settings" => .ChatSettings
+        "ai-settings" => .SettingsAi
+        "settings" => .Settings
         "mode" => .ToggleMode
         "split" => .SetMode(.Split)
         "task" => .ToggleTask

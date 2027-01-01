@@ -2,7 +2,7 @@
 namespace vault.icon
 
 @derive(Copy, Eq)
-pub enum Icon { Side, Info, Search, Plus, Close, Left, Right, Down, Pencil, Folder, Reload, Up, Graph, Trash, Tasks, Calendar, Template, Chat, Copy, Star }
+pub enum Icon { Side, Info, Search, Plus, Close, Left, Right, Down, Pencil, Folder, Reload, Up, Graph, Trash, Tasks, Calendar, Template, Chat, Copy, Star, Gear }
 
 priv fn stroke(mut c: ui.canvas.Ctx, points: [f32], ink: ui.Color) {
     let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: 3 }
@@ -29,6 +29,16 @@ pub fn paint(mut c: ui.canvas.Ctx, icon: Icon, ink: ui.Color) {
         .Copy => {
             stroke(mut c, [3.5, 10.5, 1.5, 10.5, 1.5, 1.5, 10.5, 1.5, 10.5, 3.5], ink)
             stroke(mut c, [5.5, 5.5, 14.5, 5.5, 14.5, 14.5, 5.5, 14.5, 5.5, 5.5], ink)
+        }
+        .Gear => {
+            ring(mut c, 8.0, 8.0, 2.1, 0.0, 1.0, ink)
+            ring(mut c, 8.0, 8.0, 4.6, 0.0, 1.0, ink)
+            for i in 0..8u64 {
+                let a = i.to_f32() * 0.7853982
+                let x = std.f32.cos(a)
+                let y = std.f32.sin(a)
+                stroke(mut c, [8.0 + x * 4.6, 8.0 + y * 4.6, 8.0 + x * 6.5, 8.0 + y * 6.5], ink)
+            }
         }
         .Star => stroke(mut c, [8.0, 1.8, 9.9, 5.9, 14.3, 6.4, 11.0, 9.4, 11.9, 13.8, 8.0, 11.6, 4.1, 13.8, 5.0, 9.4, 1.7, 6.4, 6.1, 5.9, 8.0, 1.8], ink)
         .Side | .Info => {

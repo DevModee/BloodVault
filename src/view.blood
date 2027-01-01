@@ -255,6 +255,7 @@ priv fn keys(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.key(.Char('f'), ctrl, .Find)
     v.key(.Char('r'), ctrl, .Rescan)
     v.key(.Char('\\'), ctrl, .ToggleSide)
+    v.key(.Char(','), ctrl, .Settings)
     v.key(.Char('g'), ctrl, .ToggleGraph)
     v.key(.Char('j'), both, .ToggleChat)
     if !s.tabs.is_empty() && s.tabs[s.active].canvas is .Some(_) && s.palette is .None && s.dialog is .None {
@@ -314,12 +315,13 @@ priv fn side(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.col("side", ui.Box { w: fixed(w), h: .Fill, style: back }) { mut v =>
         // A Mac draws the window buttons over the top left corner.
         let lead: f32 = if s.mac { 78.0 } else { 16.0 }
-        let room = w - 100.0 - lead
+        let room = w - 130.0 - lead
         v.row("head", ui.Box { w: .Fill, h: fixed(40.0), align: .Center, gap: 2.0, pad: ui.Insets { left: lead, right: 8.0 } }) { mut v =>
             v.col("name", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 let name = fit(mut v, vault.path.file_name(std.text.replace_ascii_byte(s.root, '\\', '/')), room, 13.5, 2)
                 put(mut v, name, 0.0, 20.0, room, 13.5, 2, th.text)
             }
+            icon_button(th, mut v, "settings", "Settings", .Gear, false, .Settings)
             icon_button(th, mut v, "new", "New note", .Plus, false, .NewNote)
             icon_button(th, mut v, "reload", "Read the folder again", .Reload, false, .Rescan)
             icon_button(th, mut v, "folder", "Open another folder", .Folder, false, .PickFolder)
@@ -2316,6 +2318,7 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             let text = v.style(ui.Style { overlay: true, font: ui.Font.sized(13.5, 0), color: .Some(rgb(th.soft)) })
             match s.dialog {
                 .None => {}
+                .Settings => settings(th, s, mut v)
                 .Folder { old, name, error } => {
                     let new = old.is_empty()
                     v.text("head", if new { "New folder" } else { "Rename or move folder" }, head)
@@ -2383,6 +2386,69 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         v.on_click(.Idle)
     }
     v.on_click(.Escape)
+}
+
+priv const SETTING_H: f32 = 42.0
+
+/// A name, what it does under it, and room on the right for its buttons.
+priv fn setting(th: Look, mut v: ui.View<vault.app.Msg>, name: str, hint: str, room: f32) {
+    let w = 416.0 - room
+    let shown = fit(mut v, name, w, 13.5, 1)
+    put(mut v, shown, 0.0, 13.0, w, 13.5, 1, th.text)
+    let under = fit(mut v, hint, w, 12.0, 0)
+    put(mut v, under, 0.0, 30.0, w, 12.0, 0, th.muted)
+}
+
+/// The settings that would otherwise only be commands. Each one applies and is kept at once.
+priv fn settings(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let line = ui.Box { w: .Fill, h: fixed(SETTING_H), align: .Center, justify: .End, gap: 4.0 }
+    v.row("head", ui.Box { w: .Fill, h: fixed(24.0) }) { mut v =>
+        put(mut v, "Settings", 0.0, 12.0, 200.0, 16.0, 2, th.text)
+        let about = "BloodVault ${s.version}"
+        let w = v.measure_text(about, ui.Font.sized(12.0, 0))
+        put(mut v, about, 416.0 - w, 12.0, w, 12.0, 0, th.muted)
+    }
+    v.col("rows", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("theme", line) { mut v =>
+            setting(th, mut v, "Theme", "For every vault", 140.0)
+            choice(th, mut v, "dark", "Dark", 60.0, 28.0, !s.light, if s.light { .ToggleTheme } else { .Idle })
+            choice(th, mut v, "light", "Light", 60.0, 28.0, s.light, if s.light { .Idle } else { .ToggleTheme })
+        }
+        v.row("vault", line) { mut v =>
+            setting(th, mut v, "Folder of notes", if s.root.is_empty() { "None is open" } else { s.root.clone() }, 90.0)
+            choice(th, mut v, "change", if s.root.is_empty() { "Open" } else { "Change" }, 76.0, 28.0, true, .PickFolder)
+        }
+        if s.root.is_empty() { return }
+        v.row("ai", line) { mut v =>
+            setting(th, mut v, "AI", if s.ai.provider is .Some(p) { "Uses ${p.name()}" } else { "No provider chosen. Nothing is sent." }, 90.0)
+            choice(th, mut v, "open", "Set up", 76.0, 28.0, true, .SettingsAi)
+        }
+        v.row("scripts", line) { mut v =>
+            setting(th, mut v, "DataviewJS scripts", "Runs the scripts in the notes of this vault", 120.0)
+            switch(th, mut v, s.extra.run, .ToggleScripts)
+        }
+        // What is left of the window under the rows above.
+        let room = std.num.max(s.h - 400.0, 0.0) / SETTING_H
+        let shown = std.num.min(s.plugins.len(), room.to_u64())
+        for i in 0..shown {
+            v.row_ix(i, line) { mut v =>
+                setting(th, mut v, s.plugins[i].name, "Plugin of this vault", 120.0)
+                switch(th, mut v, s.plugins[i].on, .TogglePlugin(s.plugins[i].id.clone()))
+            }
+        }
+        v.row("more", ui.Box { w: .Fill, h: fixed(26.0) }) { mut v =>
+            let left = s.plugins.len() - shown
+            let keys = s.key_name("Ctrl+P")
+            let text = if left == 0 { "$keys lists every command with its key." } else { "$left more plugins in $keys, with every command." }
+            put(mut v, text, 0.0, 17.0, 416.0, 12.0, 0, th.muted)
+        }
+    }
+}
+
+priv fn switch(th: Look, mut v: ui.View<vault.app.Msg>, on: bool, move msg: vault.app.Msg) {
+    let other = msg.clone()
+    choice(th, mut v, "off", "Off", 50.0, 28.0, !on, if on { move msg } else { .Idle })
+    choice(th, mut v, "on", "On", 50.0, 28.0, on, if on { .Idle } else { move other })
 }
 
 /// Cancel, an optional second choice and the main one.

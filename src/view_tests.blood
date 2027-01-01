@@ -296,6 +296,40 @@ test "every button in the window does its job" {
     }
 }
 
+test "the settings open from the sidebar and apply at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = open(tmp.path())?
+        let light = d.s.light
+        click(mut d, 152.0, 20.0)
+        assert d.s.dialog is .Settings
+        // The card is 460 wide in the middle, and its rows start under the title.
+        let rows: [f32; 4] = [231.0, 273.0, 315.0, 357.0]
+        click(mut d, 818.0, rows[0])
+        assert d.s.light && d.s.dialog is .Settings
+        click(mut d, 754.0, rows[0])
+        assert !d.s.light
+        // The side already picked does nothing.
+        click(mut d, 754.0, rows[0])
+        assert !d.s.light
+        click(mut d, 823.0, rows[3])
+        assert d.s.extra.run
+        click(mut d, 769.0, rows[3])
+        assert !d.s.extra.run
+        // The AI has more settings, in its own panel.
+        click(mut d, 810.0, rows[2])
+        assert d.s.dialog is .None && d.s.chat.open && d.s.chat.settings
+        press(mut d, .Escape)
+        assert !d.s.chat.settings
+        press(mut d, .Char(','), ui.Mods { cmd: true })
+        assert d.s.dialog is .Settings
+        press(mut d, .Escape)
+        assert d.s.dialog is .None
+        if light { d.s.light = true }
+    }
+}
+
 test "links and task boxes in the preview take the pointer" {
     provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
