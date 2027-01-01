@@ -38,3 +38,45 @@ test "a query reply loses its fence and lands on lines of its own" {
     assert vault.assist.query_block("text", "LIST") == "\n\n```dataview\nLIST\n```\n"
     assert vault.assist.query_block("text\n", "LIST") == "\n```dataview\nLIST\n```\n"
 }
+
+priv fn graph() -> vault.index.Index {
+    vault.index.build([
+        vault.index.Note.new("Drip.md", "Irrigation with emitters. See [[Garden]]. #water"),
+        vault.index.Note.new("Garden.md", "The yard plan."),
+        vault.index.Note.new("Filters.md", "Clean the emitters monthly."),
+        vault.index.Note.new("Rain.md", "Barrel. #water"),
+        vault.index.Note.new("Hidden.md", "---\nai: false\n---\nemitters #water"),
+        vault.index.Note.new("Taxes.md", "Unrelated numbers."),
+        vault.index.Note.new("Seeds.md", "Order from [[Garden]]."),
+    ], [])
+}
+
+priv fn paths(ix: vault.index.Index, found: Vec<u32>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in found { out.push(ix.notes[c.to_u64()].path.clone()) }
+    out
+}
+
+test "link candidates share tags, rare words or neighbours and skip linked and excluded notes" {
+    let ix = graph()
+    let id = ix.find_path("Drip.md") ?? 0
+    let found = vault.assist.link_candidates(ix, id, ix.notes[id.to_u64()].text, [])
+    let names = paths(ix, found)
+    assert names.contains("Filters.md") && names.contains("Rain.md") && names.contains("Seeds.md")
+    assert !names.contains("Garden.md") && !names.contains("Hidden.md") && !names.contains("Drip.md") && !names.contains("Taxes.md")
+    let sent = vault.assist.links_prompt(ix, id, ix.notes[id.to_u64()].text, found)
+    assert sent.contains("Clean the emitters") && !sent.contains("Hidden")
+
+    let reply = "Sure:\n[{\"path\":\"Filters.md\",\"reason\":\"Same emitters.\"},{\"path\":\"Garden.md\",\"reason\":\"x\"},{\"path\":\"Nope.md\"},{\"path\":\"Filters.md\"},{\"path\":\"Hidden.md\"}]"
+    let picked = vault.assist.parse_links(reply, ix, id, found) ?? []
+    assert picked.len() == 1 && picked[0].path == "Filters.md" && picked[0].target == "Filters" && picked[0].reason == "Same emitters."
+    assert vault.assist.parse_links("no json here", ix, id, found) is .None
+    assert vault.assist.parse_links("[]", ix, id, found) is .Some(_)
+}
+
+test "links never land inside frontmatter" {
+    let note = "---\na: 1\n---\nbody\n"
+    assert vault.assist.with_links(note, 0, ["X"]) == "---\na: 1\n---\nbody\n\n[[X]]\n"
+    assert vault.assist.with_links(note, 5, ["X"]) == "---\na: 1\n---\nbody\n\n[[X]]\n"
+    assert vault.assist.with_links("see here.", 3, ["X", "Y"]) == "see [[X]] [[Y]] here."
+}

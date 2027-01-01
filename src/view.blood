@@ -260,7 +260,7 @@ priv fn keys(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.key(.Char('j'), both, .ToggleChat)
     v.key(.Char('e'), both, .InlineOpen)
     // An inline change is a yes or no question.
-    if s.review.shown && s.review.origin == .Inline && s.review.pending() > 0 { v.key(.Enter, none, .ReviewAcceptAll) }
+    if s.review.shown && s.review.origin.from_card() && s.review.pending() > 0 { v.key(.Enter, none, .ReviewAcceptAll) }
     if !s.tabs.is_empty() && s.tabs[s.active].canvas is .Some(_) && s.palette is .None && s.dialog is .None {
         v.key(.Char('v'), ctrl, .CanvasPaste)
         v.key(.Delete, none, .CanvasDelete)
@@ -2244,6 +2244,34 @@ priv fn assist_card(th: Look, s: vault.app.State, tool: vault.assist.Tool, mut v
                         v.row("sends", ui.Box { w: .Fill, h: fixed(18.0), align: .Center }) { mut v =>
                             put(mut v, "Sends the request, the date, tags and property names. No note text.", 0.0, 15.0, w - 36.0, 12.0, 0, th.muted)
                         }
+                    }
+                }
+                .Links => {
+                    v.text("head", "Suggest links", head)
+                    v.on_key(.Escape, ui.Mods {}, .Escape)
+                    for k in 0..a.links.len() {
+                        let link = a.links[k]
+                        v.row("link${k}", ui.Box { w: .Fill, h: fixed(42.0), align: .Center, gap: 8.0 }) { mut v =>
+                            choice(th, mut v, "pick", if link.on { "Added" } else { "Add" }, 66.0, 28.0, link.on, .LinksPick(k))
+                            v.col("what", ui.Box { w: fixed(w - 110.0), h: fixed(40.0) }) { mut v =>
+                                v.row("name", ui.Box { w: .Fill, h: fixed(20.0), align: .Center }) { mut v => put(mut v, link.target, 0.0, 10.0, w - 110.0, 13.5, 2, th.text) }
+                                v.row("why", ui.Box { w: .Fill, h: fixed(20.0), align: .Center }) { mut v =>
+                                    let why = fit(mut v, link.reason, w - 112.0, 12.5, 0)
+                                    put(mut v, why, 0.0, 10.0, w - 110.0, 12.5, 0, th.muted)
+                                }
+                            }
+                        }
+                    }
+                    if a.answered && a.links.is_empty() {
+                        v.row("none", ui.Box { w: .Fill, h: fixed(22.0), align: .Center }) { mut v => put(mut v, "No note deserves a link from this one.", 0.0, 11.0, w - 36.0, 13.0, 0, th.soft) }
+                    }
+                    if !a.links.is_empty() {
+                        v.row("actions", ui.Box { w: .Fill, h: fixed(30.0), gap: 8.0 }) { mut v =>
+                            choice(th, mut v, "propose", "Add at cursor", 130.0, 30.0, true, .LinksAdd)
+                        }
+                    }
+                    v.row("sends", ui.Box { w: .Fill, h: fixed(18.0), align: .Center }) { mut v =>
+                        put(mut v, "Sends this note and the first lines of related notes.", 0.0, 9.0, w - 36.0, 12.0, 0, th.muted)
                     }
                 }
             }

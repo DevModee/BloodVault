@@ -126,6 +126,9 @@ pub enum Msg {
     QueryOpen
     QueryRun
     QueryInsert
+    LinksOpen
+    LinksPick { at: u64 }
+    LinksAdd
     AiExcludedDraft { text: str }
     AiExcludeAdd
     AiExcludeRemove { path: str }
@@ -1243,6 +1246,59 @@ priv fn State.insert_query(mut s: State, mut cmds: ui.Cmds<Msg>) {
     s.focus_editor(mut cmds)
 }
 
+/// Looks for related notes on this computer and asks the model which deserve a link.
+priv fn State.open_links(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if !(s.dialog is .None) || s.tabs.is_empty() || s.tabs[s.active].canvas is .Some(_) { return }
+    let i = s.active
+    if s.tabs[i].read_only { s.say("This file is not UTF-8 text, so it opens read-only", true); return }
+    if s.tabs[i].mode == .Read { s.say("Edit the note and put the cursor where the links go", true); return }
+    let path = s.tabs[i].path.clone()
+    let text = s.tabs[i].buf.text.clone()
+    if !s.ai_vault.read {
+        s.say("Link suggestions need vault access. Turn it on in AI settings", true)
+        s.chat.open = true
+        if !s.chat.settings { s.chat.toggle_settings() }
+        return
+    }
+    if vault.settings.excluded(path, text, s.ai_vault.excluded) { s.say("This note is excluded from AI.", true); return }
+    let id = s.ix.find_path(path) ?? return
+    if !s.ready_for_ai() { return }
+    let candidates = vault.assist.link_candidates(s.ix, id, text, s.ai_vault.excluded)
+    if candidates.is_empty() { s.say("No related notes found", false); return }
+    s.palette = .None
+    s.review.shown = false
+    let user = vault.assist.links_prompt(s.ix, id, text, candidates)
+    s.assist = vault.assist.Assist { card: .Some(.Links), path, candidates: move candidates }
+    s.send_once([
+        vault.ai.ChatMessage { role: "system", content: vault.assist.LINKS_SYSTEM },
+        vault.ai.ChatMessage { role: "user", content: user },
+    ], 4096)
+    cmds.focus(ui.key("root"))
+}
+
+priv fn State.links_reply(mut s: State, reply: str) {
+    let id = s.ix.find_path(s.assist.path) ?? { s.assist.error = "The note is no longer in the vault."; return }
+    let links = vault.assist.parse_links(reply, s.ix, id, s.assist.candidates) ?? { s.assist.error = "The model did not reply with a list of links. Try another model."; return }
+    s.assist.links = links
+    s.assist.answered = true
+}
+
+/// Proposes the ticked links at the cursor, as a change to review.
+priv fn State.add_links(mut s: State) {
+    if !(s.assist.card == .Some(.Links)) { return }
+    let targets: Vec<str> = []
+    for l in s.assist.links { if l.on { targets.push(l.target.clone()) } }
+    if targets.is_empty() { s.assist.error = "Tick at least one note."; return }
+    let path = s.assist.path.clone()
+    let i = match s.tab_of(path) { .Some(i) => i, .None => { s.assist.error = "The note was closed. Nothing was added."; return } }
+    s.assist = vault.assist.Assist.new()
+    s.front(i)
+    let now = s.tabs[i].buf.text.clone()
+    let (at, _) = s.tabs[i].buf.selection()
+    let item = vault.changes.Item.edit(path, now, vault.assist.with_links(now, at, targets))
+    s.review.propose([move item], .Link, "")
+}
+
 /// True when a request can be made. Otherwise says why and shows the settings.
 priv fn State.ready_for_ai(mut s: State) -> bool {
     if s.ai.provider is .None {
@@ -1320,6 +1376,7 @@ pub fn State.take_assist(mut s: State) -> bool {
     match s.assist.card {
         .Some(.Inline) => s.inline_reply(reply.text.clone())
         .Some(.Query) => s.query_reply(reply.text.clone())
+        .Some(.Links) => s.links_reply(reply.text.clone())
         .None => {}
     }
     true
@@ -1747,7 +1804,7 @@ priv fn State.leave_overlay(mut s: State) -> bool {
     if s.find is .Some(_) { s.find = .None; return true }
     if s.review.shown {
         // An inline change is one question, so leaving it answers no.
-        if s.review.origin == .Inline { s.review.reject_all() }
+        if s.review.origin.from_card() { s.review.reject_all() }
         s.review.shown = false
         return true
     }
@@ -1944,6 +2001,9 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .QueryOpen => s.open_query(mut cmds)
         .QueryRun => s.run_query()
         .QueryInsert => s.insert_query(mut cmds)
+        .LinksOpen => s.open_links(mut cmds)
+        .LinksPick(at) => if at < s.assist.links.len() { s.assist.links[at].on = !s.assist.links[at].on; s.assist.error = "" }
+        .LinksAdd => s.add_links()
         .AiVaultRead(read) => if s.ai_vault.read != read {
             s.ai_vault.read = read
             s.jobs.push(.AiVault)
@@ -2268,6 +2328,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("find", "Find in this note", "Ctrl+F"))
         out.push(("inline", "AI: edit the selection", "Ctrl+Shift+E"))
         out.push(("query", "AI: write a Dataview query", ""))
+        out.push(("links", "AI: suggest links", ""))
         out.push(("replace", "Find and replace", "Ctrl+H"))
         out.push(("rename", "Rename or move this note", "F2"))
         out.push(("delete", "Delete this note", ""))
@@ -2299,6 +2360,7 @@ priv fn command_msg(id: str) -> Msg {
         "review" => .ReviewOpen
         "inline" => .InlineOpen
         "query" => .QueryOpen
+        "links" => .LinksOpen
         "mode" => .ToggleMode
         "split" => .SetMode(.Split)
         "task" => .ToggleTask
