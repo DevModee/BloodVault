@@ -1,0 +1,17 @@
+namespace vault.assist.tests
+
+test "an inline reply keeps the spacing of the selection and loses its wrapping" {
+    assert vault.assist.clean_inline("  - teh item\n", "- the item") == "  - the item\n"
+    assert vault.assist.clean_inline("teh", "```markdown\nthe\n```") == "the"
+    assert vault.assist.clean_inline("teh", "<text>\nthe\n</text>") == "the"
+    assert vault.assist.clean_inline("```\ncode\n```", "```\nCODE\n```") == "```\nCODE\n```"
+    assert vault.assist.clean_inline("año", "  año nuevo  ") == "año nuevo"
+}
+
+test "an action says what to do, and a custom one needs words" {
+    assert vault.assist.instruction(.Translate, "  Spanish ") == .Some("Translate it into Spanish.")
+    assert vault.assist.instruction(.Translate, "") == .Some("Translate it into English.")
+    assert vault.assist.instruction(.Custom, "   ") is .None
+    assert vault.assist.instruction(.Custom, "Use a table") == .Some("Use a table")
+    assert vault.assist.output_limit(10) == 4096 && vault.assist.output_limit(200000) == 16384
+}
