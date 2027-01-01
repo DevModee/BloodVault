@@ -162,7 +162,7 @@ priv fn Panel.begin_once(mut p: Panel) needs { std.sys.Env, ui.desktop.Credentia
         }
         key_text = found ?? ""
     }
-    let code = vault.ai.Transport.start(provider.dest(), p.ai_port, vault.ai.IDLE_MS, std.bytes.of_str(key_text).view_of(), std.bytes.of_str(p.once_body).view_of())
+    let code = vault.ai.Transport.start(provider.dest(), p.ai_port, vault.ai.IDLE_MS, std.bytes.of_str(key_text).view_of(), std.bytes.of_str(p.once_request()).view_of())
     if code != 0 { p.finish_once(code) }
 }
 
