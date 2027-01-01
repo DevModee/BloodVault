@@ -57,12 +57,13 @@ pub struct Done {
     pub to: str = ""
     pub before: str = ""
     pub after: str = ""
-    /// The text of the moved note right after the move.
-    pub moved_text: str = ""
     pub created: bool = false
     pub edited: bool = false
     pub moved: bool = false
 }
+
+/// Where the note is once the batch is written.
+pub fn Done.now_at(d: Done) -> str { if d.moved { d.to.clone() } else { d.path.clone() } }
 
 @derive(Copy, Eq, Show)
 pub enum Origin { Agent, Inline, Link }

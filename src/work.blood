@@ -1246,7 +1246,11 @@ priv fn apply_changes(mut s: vault.app.State, which: Option<u64>) needs { std.sy
             }
         }
     }
-    // Moving rewrites links, so it waits until every text is on disk.
+    // Moving rewrites links, also in notes of this batch. Remember which of the notes written
+    // earlier are still as they were left, so undo can tell that rewrite from a later edit.
+    let mine: Vec<bool> = []
+    for done in s.review.batch { mine.push(text_of(s, done.now_at()) == .Some(done.after.clone())) }
+    // Moving waits until every text is on disk.
     for n in 0..applied.len() {
         if applied[n].to.is_empty() { continue }
         let from = applied[n].path.clone()
@@ -1260,8 +1264,14 @@ priv fn apply_changes(mut s: vault.app.State, which: Option<u64>) needs { std.sy
             s.review.mark(rows[n], .Failed(said))
         } else {
             applied[n].moved = true
-            applied[n].moved_text = text_of(s, to) ?? ""
         }
+    }
+    for k in 0..s.review.batch.len() {
+        if !mine[k] { continue }
+        if text_of(s, s.review.batch[k].now_at()) is .Some(text) { s.review.batch[k].after = text }
+    }
+    for n in 0..applied.len() {
+        if text_of(s, applied[n].now_at()) is .Some(text) { applied[n].after = text }
     }
     let count: u64 = 0
     for done in move applied {
@@ -1283,36 +1293,42 @@ priv fn undo_changes(mut s: vault.app.State) needs { std.sys.Fs, std.sys.Env, st
     if batch.is_empty() { return }
     let kept: Vec<str> = []
     let n = batch.len()
-    // Moves go back first, in reverse, so the links are what they were before the texts return.
+    // Checked before anything moves, because moving back rewrites links in these notes too.
+    let clean: Vec<bool> = []
+    for done in batch {
+        let path = done.now_at()
+        let dirty = s.tab_of(path) is .Some(i) && s.tabs[i].dirty
+        let same = !dirty && text_of(s, path) == .Some(done.after.clone())
+        if !same { kept.push(path) }
+        clean.push(same)
+    }
+    // New notes go first, then moves in reverse, then the old texts.
+    for k in 0..n {
+        if !batch[k].created || !clean[k] { continue }
+        let path = batch[k].path.clone()
+        if vault.disk.trash(s.root, path) is .Some(_) { kept.push(path); continue }
+        s.forget(path)
+    }
     for back in 0..n {
         let at = n - 1 - back
-        if !batch[at].moved { continue }
+        if !batch[at].moved || !clean[at] { continue }
         let to = batch[at].to.clone()
-        let clean = !(s.tab_of(to) is .Some(i) && s.tabs[i].dirty)
-        if !clean || text_of(s, to) != .Some(batch[at].moved_text.clone()) || move_note(mut s, to, batch[at].path.clone()) is .Some(_) {
+        if move_note(mut s, to, batch[at].path.clone()) is .Some(_) {
             kept.push(to)
+            clean[at] = false
         }
     }
     for back in 0..n {
         let done = batch[n - 1 - back]
-        if done.moved && kept.contains(done.to) { continue }
+        if done.created || !done.edited || !clean[n - 1 - back] { continue }
         let path = done.path.clone()
-        if done.created {
-            if s.tab_of(path) is .Some(i) && s.tabs[i].dirty { kept.push(path); continue }
-            if text_of(s, path) != .Some(done.after.clone()) { kept.push(path); continue }
-            if vault.disk.trash(s.root, path) is .Some(_) { kept.push(path); continue }
-            s.forget(path)
-        } else if done.edited {
-            let d = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => { kept.push(path); continue } }
-            if s.tab_of(path) is .Some(i) {
-                if s.tabs[i].buf.text != done.after || d.stamp != s.tabs[i].stamp { kept.push(path); continue }
-                if !put_open(mut s, i, path, done.before) { kept.push(path) }
-            } else {
-                if d.text != done.after { kept.push(path); continue }
-                d.text = done.before.clone()
-                if vault.disk.save(s.root, path, d, false, true) is .Done(_) { learn(mut s, path, done.before) }
-                else { kept.push(path) }
-            }
+        let d = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => { kept.push(path); continue } }
+        if s.tab_of(path) is .Some(i) {
+            if d.stamp != s.tabs[i].stamp || !put_open(mut s, i, path, done.before) { kept.push(path) }
+        } else {
+            d.text = done.before.clone()
+            if vault.disk.save(s.root, path, d, false, true) is .Done(_) { learn(mut s, path, done.before) }
+            else { kept.push(path) }
         }
     }
     for k in 0..s.review.items.len() {
