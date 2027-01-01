@@ -175,7 +175,7 @@ pub fn Session.tools(s: Session) -> str {
 }
 
 /// Request body for the next model call, including the system message.
-pub fn Session.request(s: Session, model: str) -> str {
+pub fn Session.request(s: Session, model: str, limit_field: str = "max_tokens") -> str {
     let all: Vec<vault.ai.ChatMessage> = [vault.ai.ChatMessage { role: "system", content: s.system() }]
     for i in 0..s.messages.len() {
         let m = s.messages[i]
@@ -185,7 +185,7 @@ pub fn Session.request(s: Session, model: str) -> str {
         }
         all.push(vault.ai.ChatMessage { role: m.role.clone(), content: m.content.clone(), calls: move calls, tool_call_id: m.tool_call_id.clone() })
     }
-    vault.ai.request_body(model, all, s.tools(), true, 0)
+    vault.ai.request_body(model, all, s.tools(), true, 0, limit_field)
 }
 
 /// Remembers the answer before this response, so live text adds to what was already shown.

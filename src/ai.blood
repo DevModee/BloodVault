@@ -42,6 +42,9 @@ pub fn Provider.name(p: Provider) -> str {
 
 pub fn Provider.uses_key(p: Provider) -> bool { !(p is .Ollama) }
 
+/// The name of the output limit. OpenAI's newer models refuse `max_tokens`.
+pub fn Provider.limit_field(p: Provider) -> str { if p is .OpenAI { "max_completion_tokens" } else { "max_tokens" } }
+
 /// True when the request leaves this computer.
 pub fn Provider.remote(p: Provider) -> bool {
     match p {
@@ -97,14 +100,14 @@ pub fn encode_message(m: ChatMessage) -> str {
 }
 
 /// Builds a full request with tool definitions (`[`...`]`, empty for none) and usage reporting.
-pub fn request_body(model: str, messages: Vec<ChatMessage>, tools: str, stream: bool, max_tokens: u64) -> str {
+pub fn request_body(model: str, messages: Vec<ChatMessage>, tools: str, stream: bool, max_tokens: u64, limit_field: str = "max_tokens") -> str {
     let limit = if max_tokens == 0 { MAX_TOKENS } else { max_tokens }
     let out = "{\"model\":${std.json.encode(model)},\"messages\":["
     for i in 0..messages.len() {
         if i > 0 { out.push(",") }
         out.push(encode_message(messages[i]))
     }
-    out.push("],\"stream\":${stream},\"max_tokens\":$limit")
+    out.push("],\"stream\":${stream},\"$limit_field\":$limit")
     if !tools.is_empty() { out.push(",\"tools\":$tools,\"tool_choice\":\"auto\"") }
     if stream { out.push(",\"stream_options\":{\"include_usage\":true}") }
     out.push("}")

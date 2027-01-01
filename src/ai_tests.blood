@@ -547,3 +547,10 @@ test "transport streams, lists models, reports errors and cancels stops" {
         }
     }
 }
+
+test "OpenAI is asked for its output limit by the newer name" {
+    let messages: Vec<vault.ai.ChatMessage> = [vault.ai.ChatMessage { role: "user", content: "hi" }]
+    let body = vault.ai.request_body("m", messages, "", true, 10, vault.ai.Provider.OpenAI.limit_field())
+    assert body.ends_with("\"max_completion_tokens\":10}") && !body.contains("\"max_tokens\"")
+    assert vault.ai.Provider.Bf16.limit_field() == "max_tokens" && vault.ai.Provider.Ollama.limit_field() == "max_tokens"
+}
