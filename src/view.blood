@@ -257,6 +257,8 @@ priv fn keys(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.key(.Char('\\'), ctrl, .ToggleSide)
     v.key(.Char('g'), ctrl, .ToggleGraph)
     v.key(.Char('j'), both, .ToggleChat)
+    // An inline change is a yes or no question.
+    if s.review.shown && s.review.origin == .Inline && s.review.pending() > 0 { v.key(.Enter, none, .ReviewAcceptAll) }
     if !s.tabs.is_empty() && s.tabs[s.active].canvas is .Some(_) && s.palette is .None && s.dialog is .None {
         v.key(.Char('v'), ctrl, .CanvasPaste)
         v.key(.Delete, none, .CanvasDelete)
@@ -468,7 +470,9 @@ priv fn opens(mut v: ui.View<vault.app.Msg>, path: str, line: Option<u32>, area:
 priv fn center(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     v.col("center", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         tabs(th, s, mut v)
-        if s.graph is .Some(g) {
+        if s.review.shown {
+            review_pane(th, s, mut v)
+        } else if s.graph is .Some(g) {
             graph_pane(th, s, g, mut v)
         } else if s.tasks is .Some(b) {
             tasks_pane(th, s, b, mut v)
@@ -493,6 +497,92 @@ priv fn center(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                 } else if p.read > 0.0 { preview(th, s, mut v, p.read, p.h, p.edit > 0.0) }
             }
         }
+    }
+}
+
+/// Proposed changes as a line diff. Nothing is written until Accept is pressed.
+priv fn review_pane(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let w = s.panes().body
+    let pending = s.review.pending()
+    v.row("reviewbar", ui.Box { w: .Fill, h: fixed(vault.app.BAR_H), align: .Center, pad: ui.Insets.xy(12.0, 0.0), gap: 6.0 }) { mut v =>
+        fill(mut v, 0.0, vault.app.BAR_H - 1.0, w, 1.0, rgb(th.line))
+        let title = if !s.review.notice.is_empty() { s.review.notice.clone() }
+            else if pending == 1 { "1 note to review" }
+            else { "$pending notes to review" }
+        let room = std.num.max(w - 420.0, 0.0)
+        let shown = fit(mut v, title, room, 13.0, 1)
+        put(mut v, shown, 16.0, vault.app.BAR_H / 2.0, room, 13.0, 1, th.soft)
+        v.space()
+        if pending > 0 {
+            choice(th, mut v, "accept-all", "Accept all", 88.0, 28.0, true, .ReviewAcceptAll)
+            choice(th, mut v, "reject-all", "Reject all", 82.0, 28.0, false, .ReviewRejectAll)
+        }
+        if !s.review.batch.is_empty() { choice(th, mut v, "undo-batch", "Undo batch", 90.0, 28.0, false, .ReviewUndo) }
+        choice(th, mut v, "close-review", "Close", 58.0, 28.0, false, .ReviewClose)
+    }
+    let n = s.review.rows.len()
+    let h = s.review_h()
+    let clip = v.style(ui.Style { clip_children: true })
+    v.row("review", ui.Box { w: .Fill, h: fixed(h), style: clip }) { mut v =>
+        let at = window_of(n, vault.changes.ROW_H, s.review.y, h)
+        v.list("list", ui.Box { w: .Fill, h: .Fill }, at) { mut v =>
+            for i in at.first..at.end {
+                v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.changes.ROW_H), align: .Center, justify: .End, pad: ui.Insets { right: 6.0 }, gap: 4.0 }) { mut v =>
+                    review_row(th, s, mut v, i, w - 10.0)
+                }
+            }
+        }
+        track(th, mut v, "bar", .Review, s.review.y, s.review.height(), h)
+    }
+    wheel(mut v, .Review)
+}
+
+priv fn review_row(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, i: u64, w: f32) {
+    if i >= s.review.rows.len() { return }
+    let row = s.review.rows[i]
+    let k = row.item
+    if k >= s.review.items.len() { return }
+    let mid = vault.changes.ROW_H / 2.0
+    let pending = s.review.items[k].status == .Pending
+    let decision: vault.changes.Decision = if row.block < s.review.items[k].blocks.len() { s.review.items[k].blocks[row.block].decision } else { .Open }
+    let off = decision == .Rejected
+    match row.kind {
+        .Head => {
+            fill(mut v, 8.0, 1.0, w - 12.0, vault.changes.ROW_H - 2.0, rgb(th.raised), 5.0)
+            let room = std.num.max(w - 200.0, 40.0)
+            let name = fit(mut v, row.text, room, 13.5, 2)
+            put(mut v, name, 18.0, mid, room, 13.5, 2, th.text)
+            if pending {
+                let all = s.review.items[k].blocks.len()
+                let kept = s.review.items[k].kept()
+                let label: str = if kept < all { "Accept $kept of $all" } else { "Accept" }
+                choice(th, mut v, "accept", label, if kept < all { 104.0 } else { 62.0 }, 20.0, true, .ReviewAccept(k))
+                choice(th, mut v, "reject", "Reject", 56.0, 20.0, false, .ReviewReject(k))
+            } else if s.review.items[k].status == .Stale {
+                choice(th, mut v, "again", "Ask again", 78.0, 20.0, false, .ReviewRetry)
+            }
+        }
+        .Note => {
+            let room = std.num.max(w - 30.0, 40.0)
+            let text = fit(mut v, row.text, room, 12.5, 0)
+            put(mut v, text, 18.0, mid, room, 12.5, 0, th.link)
+        }
+        .Part => {
+            put(mut v, row.text, 18.0, mid, 160.0, 11.5, 2, th.muted)
+            if pending && s.review.items[k].blocks.len() > 1 {
+                choice(th, mut v, "keep", "Accept", 60.0, 20.0, decision == .Accepted, .ReviewDecide { item: k, block: row.block, accept: true })
+                choice(th, mut v, "drop", "Reject", 56.0, 20.0, off, .ReviewDecide { item: k, block: row.block, accept: false })
+            }
+        }
+        .Same | .Added | .Removed => {
+            if row.kind == .Added { fill(mut v, 8.0, 0.0, w - 12.0, vault.changes.ROW_H, tint(th, 0x2f9e5b, if off { 0.07 } else { 0.2 })) }
+            if row.kind == .Removed { fill(mut v, 8.0, 0.0, w - 12.0, vault.changes.ROW_H, tint(th, th.red, if off { 0.07 } else { 0.2 })) }
+            let sign: str = if row.kind == .Added { "+" } else if row.kind == .Removed { "-" } else { " " }
+            put(mut v, sign, 20.0, mid, 12.0, vault.app.EDIT_PT, vault.page.MONO, th.muted)
+            let ink = if row.kind == .Same || off { th.muted } else { th.text }
+            put(mut v, row.text, 40.0, mid, w - 46.0, vault.app.EDIT_PT, vault.page.MONO, ink)
+        }
+        .Gap => {}
     }
 }
 
