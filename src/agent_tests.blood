@@ -253,7 +253,8 @@ test "ask lines list refs, sent notes and tokens" {
     s.add_usage(vault.ai.Usage { prompt: 12, completion: 3 })
     assert s.finish_answer(ix, on)
     provide { vault.page.Metrics.Grid } {
-        assert s.layout(260.0, 120.0)
+        let fonts = vault.page.Fonts.new()
+        assert s.layout(260.0, 120.0, mut fonts)
         let saw_user = false
         let saw_assistant = false
         let saw_ref = false
@@ -270,6 +271,47 @@ test "ask lines list refs, sent notes and tokens" {
             }
         }
         assert saw_user && saw_assistant && saw_ref && saw_sent && saw_tokens
+    }
+}
+
+/// The visible text of a session, one entry a line.
+priv fn shown(s: vault.agent.Session) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.lines {
+        let text = line.text.clone()
+        for g in line.segs { text.push(g.text) }
+        out.push(move text)
+    }
+    out
+}
+
+test "lines kept while an answer arrives match a full layout" {
+    let ix = sample()
+    let on = vault.settings.VaultAi { read: true }
+    let s = vault.agent.Session.new()
+    provide { vault.page.Metrics.Grid } {
+        let fonts = vault.page.Fonts.new()
+        for q in 0..3 {
+            s.set_draft("Question $q")
+            assert s.submit(ix, on)
+            for part in ["**Yes", "**Yes** and", "**Yes** and\n\n- a\n- b"] {
+                s.show_stream(part)
+                assert s.layout(260.0, 120.0, mut fonts)
+            }
+            assert s.finish_answer(ix, on)
+            assert s.layout(260.0, 120.0, mut fonts) && !s.layout(260.0, 120.0, mut fonts)
+        }
+        // A question that failed takes its turn with it, and the next one replaces it.
+        s.set_draft("Lost")
+        assert s.submit(ix, on)
+        let _ = s.layout(260.0, 120.0, mut fonts)
+        s.fail("No connection")
+        let _ = s.layout(260.0, 120.0, mut fonts)
+        assert !shown(s).contains("Lost")
+        let kept = shown(s)
+        let _ = s.layout(200.0, 120.0, mut fonts)
+        let _ = s.layout(260.0, 120.0, mut fonts)
+        assert shown(s) == kept && kept.contains("Question 0") && kept.contains("Question 2")
     }
 }
 

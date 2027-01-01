@@ -1744,6 +1744,19 @@ priv fn model_label(s: vault.app.State) -> str {
     "No provider"
 }
 
+/// The runs of one row of a reply, painted from `x`.
+priv fn reply_line(th: Look, mut v: ui.View<vault.app.Msg>, segs: Vec<vault.page.Seg>, code: bool, x: f32, w: f32) {
+    if code { fill(mut v, x, 0.0, w, vault.chat.LINE_H, rgb(th.raised)) }
+    for g in segs {
+        let high = g.look.size * 1.4
+        if g.look.highlighted { fill(mut v, x + g.x - 1.0, g.y, g.w + 2.0, high, tint(th, 0xe7b733, 0.38), 2.0) }
+        if g.look.chip { fill(mut v, x + g.x - 4.0, g.y - 1.0, g.w + 8.0, high, rgb(th.raised), 4.0) }
+        let color = rgb(if g.look.ink == .Body { th.text } else { ink_of(th, g.look.ink) })
+        let _ = v.paint_text(g.text, ui.PaintText { at: ui.Rect.new(x + g.x, g.y, g.w + 8.0, high), color, font: ui.Font.sized(g.look.size, g.look.face) })
+        if g.look.strike { fill(mut v, x + g.x, g.y + g.look.size * 0.75, g.w, 1.0, color) }
+    }
+}
+
 priv fn ask_line(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, kind: vault.agent.Kind, text: str, path: str, turn: u64, w: f32) {
     let mid = vault.chat.LINE_H / 2.0
     let inner = w - 40.0
@@ -1755,7 +1768,7 @@ priv fn ask_line(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>, ki
             let answer = if turn < s.chat.ask.turns.len() { s.chat.ask.turns[turn].answer.clone() } else { "" }
             if !answer.is_empty() { choice(th, mut v, "copy", "Copy", 52.0, 22.0, false, .AiCopy(answer)) }
         }
-        .AssistantText => if !text.is_empty() { put(mut v, text.clone(), 18.0, mid, inner, 14.0, 0, th.text) }
+        .AssistantText => {}
         .Ref => {
             put(mut v, "Source", 18.0, mid, 64.0, 12.5, 2, th.muted)
             let refw = std.num.min(w - 100.0, 240.0)
@@ -1849,6 +1862,7 @@ priv fn chat(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     if ai {
                         let line = p.ask.lines[i]
                         v.row_ix(i, ui.Box { w: .Fill, h: fixed(vault.chat.LINE_H), align: .Center, justify: .End, pad: ui.Insets { right: 8.0 } }) { mut v =>
+                            if line.kind == .AssistantText { reply_line(th, mut v, line.segs, line.code, 18.0, w - 54.0); return }
                             ask_line(th, s, mut v, line.kind, line.text.clone(), line.path.clone(), line.turn, w)
                         }
                     } else {

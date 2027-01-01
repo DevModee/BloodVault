@@ -23,6 +23,9 @@ pub struct Line {
     pub text: str = ""
     pub path: str = ""
     pub turn: u64 = 0
+    /// The formatted runs of an answer, which has no `text`.
+    pub segs: Vec<vault.page.Seg> = []
+    pub code: bool = false
 }
 
 pub struct Turn {
@@ -63,6 +66,9 @@ pub struct Session {
     pub rev: u64 = 1
     priv width: f32 = 0.0
     priv drawn: u64 = 0
+    /// The last turn laid out and its first line. The turns before it are finished.
+    priv last: u64 = 0
+    priv last_line: u64 = 0
     priv mark: u64 = 0
     priv sent_mark: u64 = 0
     priv read_mark: u64 = 0
@@ -476,22 +482,29 @@ pub fn Session.finish_answer(mut s: Session, ix: vault.index.Index, vault_ai: va
 }
 
 /// Builds the visible lines of the conversation for the panel width.
-pub fn Session.layout(mut s: Session, width: f32, h: f32) -> bool needs { vault.page.Metrics } {
+pub fn Session.layout(mut s: Session, width: f32, h: f32, mut fonts: vault.page.Fonts) -> bool needs { vault.page.Metrics } {
     if s.width == width && s.drawn == s.rev { return false }
     let before_y = s.y
     let old_h = s.lines.len().to_f32() * vault.chat.LINE_H + 16.0
     let was_bottom = s.follow || s.y + h >= old_h - 1.0
+    // Only the last turn changes while an answer arrives, so the others keep their lines.
+    let from: u64 = if s.width == width && s.last <= s.turns.len() { s.last } else { 0 }
+    s.lines.truncate(if from == 0 { 0 } else { s.last_line })
     s.width = width
     s.drawn = s.rev
-    s.lines.clear()
-    let raw_style = s.error.clone()
-    let _ = raw_style
-    for t in 0..s.turns.len() {
+    for t in from..s.turns.len() {
+        s.last = t
+        s.last_line = s.lines.len()
         let turn = s.turns[t]
         s.lines.push(Line { kind: .User, text: "", path: "", turn: t })
         add_text(mut s, turn.question.clone(), width, t, .UserText)
         s.lines.push(Line { kind: .Assistant, text: "", path: "", turn: t })
-        if !turn.answer.trim().is_empty() { add_text(mut s, turn.answer.clone(), width, t, .AssistantText) }
+        if !turn.answer.trim().is_empty() {
+            for row in vault.page.reply(turn.answer, width, vault.chat.LINE_H, mut fonts) {
+                s.lines.push(Line { kind: .AssistantText, turn: t, segs: row.segs.clone(), code: row.code })
+            }
+            s.lines.push(Line { kind: .AssistantText, turn: t })
+        }
         for r in turn.refs {
             s.lines.push(Line { kind: .Ref, text: r.clone(), path: r.clone(), turn: t })
         }
