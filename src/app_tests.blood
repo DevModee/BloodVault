@@ -2304,3 +2304,24 @@ test "notes edited, deleted or renamed while the agent works are left alone" {
         assert s.review.batch.is_empty()
     }
 }
+
+test "an edit of the selection does not replace what an agent run left waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "one\n")?
+        put(root, "B.md", "two\n")?
+        let s = agent(root)?
+        send(mut s, .ChatDraft("change"))
+        send(mut s, .ChatSend)
+        reply(mut s, "", [("replace_text", "{\"path\":\"A.md\",\"old_text\":\"one\",\"new_text\":\"1\"}")])
+        reply(mut s, "Done.", [])
+        send(mut s, .ReviewClose)
+        send(mut s, .Open { path: "B.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        pick(mut s, "two")
+        send(mut s, .InlineOpen)
+        assert s.assist.card is .None && s.review.shown && s.review.items[0].path == "A.md"
+    }
+}

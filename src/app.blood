@@ -1177,7 +1177,7 @@ priv fn State.open_inline(mut s: State, mut cmds: ui.Cmds<Msg>) {
     if end - at > vault.assist.MAX_SELECTION_BYTES { s.say("Select less than 32 KiB", true); return }
     let path = s.tabs[i].path.clone()
     if vault.settings.excluded(path, s.tabs[i].buf.text, s.ai_vault.excluded) { s.say("This note is excluded from AI.", true); return }
-    if !s.ready_for_ai() { return }
+    if s.agent_waiting() || !s.ready_for_ai() { return }
     s.palette = .None
     s.review.shown = false
     s.assist = vault.assist.Assist { card: .Some(.Inline), path, at, old: s.tabs[i].buf.selected() }
@@ -1262,7 +1262,7 @@ priv fn State.open_links(mut s: State, mut cmds: ui.Cmds<Msg>) {
     }
     if vault.settings.excluded(path, text, s.ai_vault.excluded) { s.say("This note is excluded from AI.", true); return }
     let id = s.ix.find_path(path) ?? return
-    if !s.ready_for_ai() { return }
+    if s.agent_waiting() || !s.ready_for_ai() { return }
     let candidates = vault.assist.link_candidates(s.ix, id, text, s.ai_vault.excluded)
     if candidates.is_empty() { s.say("No related notes found", false); return }
     s.palette = .None
@@ -1297,6 +1297,14 @@ priv fn State.add_links(mut s: State) {
     let (at, _) = s.tabs[i].buf.selection()
     let item = vault.changes.Item.edit(path, now, vault.assist.with_links(now, at, targets))
     s.review.propose([move item], .Link, "")
+}
+
+/// A new edit would replace the proposals of an agent run, so those are decided first.
+priv fn State.agent_waiting(mut s: State) -> bool {
+    if s.review.pending() == 0 || s.review.origin.from_card() { return false }
+    s.say("Review or reject the pending changes first", true)
+    s.review.shown = true
+    true
 }
 
 /// True when a request can be made. Otherwise says why and shows the settings.
