@@ -1811,3 +1811,192 @@ test "a note marked ai false cannot be attached, whole or in part" {
         }
     }
 }
+
+priv fn propose(mut s: vault.app.State, move items: Vec<vault.changes.Item>) { s.review.propose(move items, .Agent, "do it") }
+
+test "rejecting everything leaves the disk byte for byte, accepting gives the proposed text" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "\u{feff}one\r\ntwo\r\nthree\r\n")?
+        put(root, "B.md", "alpha\nbeta\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        send(mut s, .Idle)
+        let items: Vec<vault.changes.Item> = [
+            vault.changes.Item.edit("A.md", "one\ntwo\nthree\n", "one\nTWO\nthree\nfour\n"),
+            vault.changes.Item.edit("B.md", "alpha\nbeta\n", "beta\n"),
+            vault.changes.Item.create("New/C.md", "# C\n\n[[A]]\n"),
+        ]
+        propose(mut s, items)
+        assert s.review.shown
+        send(mut s, .ReviewRejectAll)
+        assert get(root, "A.md")? == "\u{feff}one\r\ntwo\r\nthree\r\n" && get(root, "B.md")? == "alpha\nbeta\n"
+        assert !std.sys.Fs.exists("$root/New/C.md")? && s.review.batch.is_empty()
+
+        let again: Vec<vault.changes.Item> = [
+            vault.changes.Item.edit("A.md", "one\ntwo\nthree\n", "one\nTWO\nthree\nfour\n"),
+            vault.changes.Item.edit("B.md", "alpha\nbeta\n", "beta\n"),
+            vault.changes.Item.create("New/C.md", "# C\n\n[[A]]\n"),
+        ]
+        propose(mut s, again)
+        send(mut s, .ReviewAcceptAll)
+        assert s.review.pending() == 0
+        assert get(root, "A.md")? == "\u{feff}one\r\nTWO\r\nthree\r\nfour\r\n"
+        assert get(root, "B.md")? == "beta\n"
+        assert get(root, "New/C.md")? == "# C\n\n[[A]]\n"
+        assert s.review.batch.len() == 3 && s.ix.find_path("New/C.md") is .Some(_)
+
+        send(mut s, .ReviewUndo)
+        assert get(root, "A.md")? == "\u{feff}one\r\ntwo\r\nthree\r\n"
+        assert get(root, "B.md")? == "alpha\nbeta\n"
+        assert !std.sys.Fs.exists("$root/New/C.md")? && std.sys.Fs.exists("$root/.trash/C.md")?
+        assert s.review.notice == "The batch was undone." && s.review.batch.is_empty()
+        assert s.review.items[0].status == .Undone
+    }
+}
+
+test "an open note takes the change as one undo step, with its unsaved text as the base" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "one\r\ntwo\r\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        send(mut s, .Idle)
+        send(mut s, .SetMode(.Write))
+        let i = s.active
+        s.tabs[i].buf.place(s.tabs[i].buf.text.len(), false)
+        send(mut s, .Edit(.Insert("unsaved\n")))
+        assert s.tabs[i].dirty
+        propose(mut s, [vault.changes.Item.edit("A.md", "one\ntwo\nunsaved\n", "ONE\ntwo\nunsaved\nmore\n")])
+        send(mut s, .ReviewAccept(0))
+        assert s.tabs[i].buf.text == "ONE\ntwo\nunsaved\nmore\n" && !s.tabs[i].dirty
+        assert get(root, "A.md")? == "ONE\r\ntwo\r\nunsaved\r\nmore\r\n"
+        send(mut s, .ReviewClose)
+        send(mut s, .Edit(.Undo))
+        assert s.tabs[i].buf.text == "one\ntwo\nunsaved\n"
+    }
+}
+
+test "a note that changed, disappeared or moved since it was read is left alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "a\n")?
+        put(root, "B.md", "b\n")?
+        put(root, "C.md", "c\n")?
+        put(root, "Z.md", "z\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        send(mut s, .Idle)
+        send(mut s, .Open { path: "C.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        propose(mut s, [
+            vault.changes.Item.edit("A.md", "a\n", "A\n"),
+            vault.changes.Item.edit("B.md", "b\n", "B\n"),
+            vault.changes.Item.edit("C.md", "c\n", "C\n"),
+            vault.changes.Item.edit("Z.md", "z\n", "Z\n"),
+        ])
+        std.sys.Fs.write("$root/A.md", std.bytes.of_str("someone else\n"))?
+        std.sys.Fs.remove("$root/B.md")?
+        let i = s.active
+        s.tabs[i].buf.place(0, false)
+        send(mut s, .ReviewClose)
+        send(mut s, .Edit(.Insert("typed ")))
+        send(mut s, .ReviewOpen)
+        send(mut s, .ReviewAcceptAll)
+        assert s.review.items[0].status == .Stale && s.review.items[1].status == .Stale && s.review.items[2].status == .Stale
+        assert s.review.items[3].status == .Applied
+        assert get(root, "A.md")? == "someone else\n" && !std.sys.Fs.exists("$root/B.md")?
+        assert s.tabs[i].buf.text == "typed c\n" && get(root, "Z.md")? == "Z\n"
+
+        // Undo leaves the notes somebody wrote to afterwards.
+        std.sys.Fs.write("$root/Z.md", std.bytes.of_str("newer\n"))?
+        send(mut s, .ReviewUndo)
+        assert get(root, "Z.md")? == "newer\n"
+        assert s.review.notice == "Changed since, so left as they are: Z.md"
+    }
+}
+
+test "a move updates the links and undo puts them back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Old.md", "the note\n")?
+        put(root, "Index.md", "see [[Old]]\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        send(mut s, .Idle)
+        let moved = vault.changes.Item.edit("Old.md", "the note\n", "the note, edited\n")
+        moved.to = "Archive/New.md"
+        propose(mut s, [move moved, vault.changes.Item.edit("Index.md", "see [[Old]]\n", "see [[Old]] first\n")])
+        send(mut s, .ReviewAcceptAll)
+        assert !std.sys.Fs.exists("$root/Old.md")? && get(root, "Archive/New.md")? == "the note, edited\n"
+        let linked = get(root, "Index.md")?
+        assert linked.contains("New") && !linked.contains("[[Old]]") && linked.contains("first")
+        send(mut s, .ReviewUndo)
+        assert get(root, "Old.md")? == "the note\n" && !std.sys.Fs.exists("$root/Archive/New.md")?
+        assert get(root, "Index.md")? == "see [[Old]]\n"
+
+        // A move never replaces another note, and never leaves the vault.
+        let over = vault.changes.Item.edit("Old.md", "the note\n", "the note\n")
+        over.to = "Index.md"
+        let out = vault.changes.Item.edit("Index.md", "see [[Old]]\n", "see [[Old]]\n")
+        out.to = "../outside.md"
+        propose(mut s, [move over, move out])
+        send(mut s, .ReviewAcceptAll)
+        assert s.review.items[0].status != .Applied && s.review.items[1].status != .Applied
+        assert get(root, "Old.md")? == "the note\n" && get(root, "Index.md")? == "see [[Old]]\n"
+    }
+}
+
+test "an inline change follows its own text and is dropped when that text changed" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "intro\nbad speling\nend\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        send(mut s, .Idle)
+        let item = vault.changes.Item.inline("A.md", "intro\nbad speling\nend\n", 6, "bad speling", "bad spelling")
+        s.review.propose([move item], .Inline, "fix")
+        // Typing below the selection keeps the change valid.
+        let i = s.active
+        s.tabs[i].buf.place(s.tabs[i].buf.text.len(), false)
+        s.tabs[i].buf.insert("later\n")
+        s.tabs[i].touch()
+        send(mut s, .ReviewAccept(0))
+        assert s.tabs[i].buf.text == "intro\nbad spelling\nend\nlater\n" && !s.review.shown
+
+        let stale = vault.changes.Item.inline("A.md", "intro\nbad spelling\nend\nlater\n", 6, "bad spelling", "gone")
+        s.review.propose([move stale], .Inline, "fix")
+        s.tabs[i].buf.replace(6, 9, "new")
+        s.tabs[i].touch()
+        send(mut s, .ReviewAccept(0))
+        assert s.review.items[0].status == .Stale && s.tabs[i].buf.text == "intro\nnew spelling\nend\nlater\n"
+    }
+}
+
+test "switching vaults drops pending changes without writing them" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "one/A.md", "a\n")?
+        put(root, "two/B.md", "b\n")?
+        let s = vault.app.State.new()
+        s.loaded("$root/one", vault.disk.load("$root/one")?)
+        send(mut s, .Idle)
+        propose(mut s, [vault.changes.Item.edit("A.md", "a\n", "changed\n"), vault.changes.Item.create("N.md", "n\n")])
+        s.loaded("$root/two", vault.disk.load("$root/two")?)
+        send(mut s, .ReviewAcceptAll)
+        assert s.review.items.is_empty()
+        assert get(root, "one/A.md")? == "a\n" && !std.sys.Fs.exists("$root/one/N.md")? && !std.sys.Fs.exists("$root/two/N.md")?
+    }
+}

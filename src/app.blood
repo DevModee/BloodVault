@@ -39,7 +39,7 @@ pub enum Mode { Read, Write, Split }
 pub enum Side { Files, Tags }
 
 @derive(Copy, Eq, Show)
-pub enum Area { Tree, Edit, Read, Backs, Tasks, Chat, Settings }
+pub enum Area { Tree, Edit, Read, Backs, Tasks, Chat, Settings, Review }
 
 @derive(Eq, Show)
 pub enum Op {
@@ -110,6 +110,15 @@ pub enum Msg {
     AiPasteKey { provider: vault.ai.Provider }
     AiRemoveKey { provider: vault.ai.Provider }
     AiVaultRead { read: bool }
+    ReviewOpen
+    ReviewClose
+    ReviewDecide { item: u64, block: u64, accept: bool }
+    ReviewAccept { item: u64 }
+    ReviewAcceptAll
+    ReviewReject { item: u64 }
+    ReviewRejectAll
+    ReviewUndo
+    ReviewRetry
     AiExcludedDraft { text: str }
     AiExcludeAdd
     AiExcludeRemove { path: str }
@@ -251,6 +260,9 @@ pub enum Job {
     /// Read the clipboard into the key store.
     AiPasteKey { provider: vault.ai.Provider }
     AiRemoveKey { provider: vault.ai.Provider }
+    /// Write the accepted changes, all of them or one note's.
+    ApplyChanges { item: Option<u64> }
+    UndoChanges
     Quit
 }
 
@@ -377,6 +389,8 @@ pub struct State {
     pub ai: vault.settings.Settings = vault.settings.Settings {}
     pub ai_vault: vault.settings.VaultAi = vault.settings.VaultAi {}
     pub keys: vault.keys.Status = vault.keys.Status.empty()
+    /// Changes the AI proposed and the last batch written.
+    pub review: vault.changes.Review = vault.changes.Review.new()
     pub opened: std.Set<str> = std.Set.new()
     pub filter: Option<str> = .None
     pub tree: Vec<Node> = []
@@ -504,6 +518,7 @@ priv fn State.toggle_graph(mut s: State) {
     if s.root.is_empty() || !(s.dialog is .None) { return }
     s.palette = .None
     s.tasks = .None
+    s.review.shown = false
     let g = vault.graph.Graph.build(s.ix, s.ix_rev)
     s.graph = .Some(move g)
     let (w, h) = s.graph_size()
@@ -516,6 +531,7 @@ priv fn State.toggle_tasks(mut s: State) {
     s.autosave()
     s.palette = .None
     s.graph = .None
+    s.review.shown = false
     s.tasks = .Some(vault.tasks.Board {})
 }
 
@@ -812,6 +828,7 @@ pub fn State.open(mut s: State, path: str, fresh: bool, line: Option<u32>, visit
     s.palette = .None
     s.graph = .None
     s.tasks = .None
+    s.review.shown = false
     s.reveal_in_tree(path)
     if s.tab_of(path) is .Some(i) {
         s.active = i
@@ -895,6 +912,7 @@ pub fn State.session(s: State) -> str {
 pub fn State.front(mut s: State, at: u64) {
     if at >= s.tabs.len() { return }
     s.active = at
+    s.review.shown = false
     let path = s.tabs[at].path.clone()
     s.reveal_in_tree(path)
     s.visit(path)
@@ -925,6 +943,7 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     s.say(if s.skipped > 0 { "${s.skipped} files could not be read" } else { "" }, true)
     if same { return }
     s.chat.reset()
+    s.review = vault.changes.Review.new()
     s.root = root.clone()
     s.tabs.clear()
     s.places.clear()
@@ -1115,8 +1134,25 @@ pub fn State.chat_head(s: State) -> f32 {
 /// Height of the conversation, between the header and the attachment and compose rows.
 pub fn State.chat_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 124.0 - s.chat_head()) }
 
+/// Height of the diff, under the tabs and the review buttons.
+pub fn State.review_h(s: State) -> f32 { std.num.max(s.h - TABS_H - BAR_H - s.foot_h(), 60.0) }
+
+/// How many characters of a diff line fit in the review pane.
+pub fn State.review_cols(s: State) -> u64 { (std.num.max(s.panes().body - 80.0, 160.0) / s.cell).to_u64() }
+
 /// The settings screen takes the place of the conversation, attachment and compose rows.
 pub fn State.settings_h(s: State) -> f32 { std.num.max(80.0, s.h - s.foot_h() - 84.0) }
+
+/// Puts the request behind the review back where it was written.
+priv fn State.ask_again(mut s: State) {
+    s.review.shown = false
+    if s.chat.busy() { return }
+    if s.review.origin == .Agent {
+        s.chat.open = true
+        s.chat.set_mode(.Agent)
+        s.chat.set_draft(s.review.prompt.clone())
+    }
+}
 
 /// Keys of the fields the app focuses, as `vault.view` nests them.
 priv fn chat_id() -> ui.Id { ui.key("root").child("frame").child("main").child("chat").child("compose").child("message") }
@@ -1451,6 +1487,7 @@ priv fn State.scroll(mut s: State, area: Area, by: f32) {
             s.chat.settings_y = clamp(s.chat.settings_y + by, rows.to_f32() * vault.chat.SETTING_H - s.settings_h())
         }
         .Backs => s.backs_y = clamp(s.backs_y + by, s.backs.len().to_f32() * BACK_H + 12.0 - s.backs_view_h())
+        .Review => s.review.y = clamp(s.review.y + by, s.review.height() - s.review_h())
         .Tasks => {
             let view = s.tasks_view_h()
             let open = std.mem.replace(mut s.tasks, .None)
@@ -1502,6 +1539,12 @@ priv fn State.leave_overlay(mut s: State) -> bool {
     if !(s.dialog is .None) { s.dialog = .None; return true }
     if s.palette is .Some(_) { s.palette = .None; return true }
     if s.find is .Some(_) { s.find = .None; return true }
+    if s.review.shown {
+        // An inline change is one question, so leaving it answers no.
+        if s.review.origin == .Inline { s.review.reject_all() }
+        s.review.shown = false
+        return true
+    }
     if s.graph is .Some(_) { s.graph = .None; return true }
     if s.tasks is .Some(_) { s.tasks = .None; return true }
     if !s.tabs.is_empty() && !s.picked_text().is_empty() {
@@ -1678,6 +1721,20 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             s.chat.notice = ""
             s.jobs.push(.AiRemoveKey { provider })
         }
+        .ReviewOpen => if s.dialog is .None && !s.review.items.is_empty() {
+            s.palette = .None
+            s.graph = .None
+            s.tasks = .None
+            s.review.shown = true
+        }
+        .ReviewClose => { s.review.shown = false; s.focus_editor(mut cmds) }
+        .ReviewDecide { item, block, accept } => s.review.decide(item, block, accept)
+        .ReviewAccept(item) => if !s.chat.busy() { s.jobs.push(.ApplyChanges { item: .Some(item) }) }
+        .ReviewAcceptAll => if !s.chat.busy() && s.review.pending() > 0 { s.jobs.push(.ApplyChanges { item: .None }) }
+        .ReviewReject(item) => s.review.reject(item)
+        .ReviewRejectAll => s.review.reject_all()
+        .ReviewUndo => if !s.chat.busy() { s.jobs.push(.UndoChanges) }
+        .ReviewRetry => s.ask_again()
         .AiVaultRead(read) => if s.ai_vault.read != read {
             s.ai_vault.read = read
             s.jobs.push(.AiVault)
@@ -1934,6 +1991,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
         .Tree => (s.tree_len().to_f32() * TREE_H, s.tree_view_h())
         .Chat => if s.chat.mode == .Chat { (s.chat.active.height(), s.chat_h()) } else { (s.chat.ask.height(), s.chat_h()) }
         .Settings => (vault.chat.setting_rows(s.chat, s.ai, s.ai_vault).len().to_f32() * vault.chat.SETTING_H, s.settings_h())
+        .Review => (s.review.height(), s.review_h())
         .Backs => (s.backs.len().to_f32() * BACK_H, s.backs_view_h())
         .Tasks => (if s.tasks is .Some(b) { b.rows.len().to_f32() * TASK_H } else { return }, s.tasks_view_h())
         .Edit => if s.tabs.is_empty() { return } else { (s.tabs[s.active].edit_h(), s.panes().h) }
@@ -1943,6 +2001,7 @@ priv fn State.scroll_to(mut s: State, area: Area, part: f32) {
         .Tree => s.tree_y
         .Chat => if s.chat.mode == .Chat { s.chat.active.y } else { s.chat.ask.y }
         .Settings => s.chat.settings_y
+        .Review => s.review.y
         .Backs => s.backs_y
         .Tasks => if s.tasks is .Some(b) { b.y } else { return }
         .Edit => s.tabs[s.active].edit_y
@@ -2005,6 +2064,7 @@ priv fn State.app_commands(s: State) -> Vec<(str, str, str)> {
         out.push(("close", "Close this tab", "Ctrl+W"))
     }
     if !s.closed.is_empty() { out.push(("reopen", "Reopen the closed tab", "Ctrl+Shift+T")) }
+    if !s.review.items.is_empty() { out.push(("review", "Review the proposed changes", "")) }
     out.push(("theme", if s.light { "Use the dark theme" } else { "Use the light theme" }, ""))
     out.push(("side", "Show or hide the sidebar", "Ctrl+\\"))
     out.push(("info", "Show or hide the backlinks", ""))
@@ -2025,6 +2085,7 @@ priv fn command_msg(id: str) -> Msg {
         "graph" => .ToggleGraph
         "chat" => .ToggleChat
         "ai-settings" => .ChatSettings
+        "review" => .ReviewOpen
         "mode" => .ToggleMode
         "split" => .SetMode(.Split)
         "task" => .ToggleTask
@@ -2508,6 +2569,11 @@ pub fn State.sync(mut s: State, mut fonts: vault.page.Fonts) -> bool needs { vau
         if s.chat.mode == .Chat {
             if s.chat.active.layout(width, h) { changed = true }
         } else if s.chat.ask.layout(width, h) { changed = true }
+    }
+    if s.review.shown {
+        let cols = s.review_cols()
+        if s.review.layout(cols) { changed = true }
+        s.review.y = clamp(s.review.y, s.review.height() - s.review_h())
     }
     if s.sync_graph() { changed = true }
     if s.sync_tasks() { changed = true }

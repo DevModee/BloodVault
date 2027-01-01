@@ -57,6 +57,8 @@ pub struct Done {
     pub to: str = ""
     pub before: str = ""
     pub after: str = ""
+    /// The text of the moved note right after the move.
+    pub moved_text: str = ""
     pub created: bool = false
     pub edited: bool = false
     pub moved: bool = false
@@ -90,6 +92,8 @@ pub struct Review {
     pub rev: u64 = 1
     priv drawn: u64 = 0
     priv cols: u64 = 0
+    /// The next applied change starts a new batch.
+    priv closed: bool = false
 }
 
 /// The same line ending rule as `vault.disk.decode`: only a text that uses `\r\n` everywhere is
@@ -215,6 +219,28 @@ pub fn Item.kept(item: Item) -> u64 {
     n
 }
 
+/// What the note should say once this is accepted, given what it says now. `.None` when it is
+/// no longer the text the change was computed from.
+pub fn Item.target(item: Item, current: str) -> Option<str> {
+    if current == item.base { return .Some(item.result()) }
+    // An inline change only needs its own text to still be where it was.
+    let spot = match item.spot { .Some(x) => x, .None => return .None }
+    if item.kept() == 0 { return .Some(current.clone()) }
+    if item.kept() != item.blocks.len() { return .None }
+    let end = spot.at + spot.old.len()
+    if end > current.len() || !current.is_char_boundary(spot.at) || !current.is_char_boundary(end) { return .None }
+    if current[spot.at..end] != spot.old { return .None }
+    .Some("${current[0..spot.at]}${spot.new}${current[end..current.len()]}")
+}
+
+/// A path the AI may create or move a note to: Markdown, inside the vault and outside the
+/// folders the index skips.
+pub fn note_path(raw: str) -> Option<str> {
+    let path = vault.path.clean_note(raw)?
+    for part in path.split("/") { if vault.path.is_ignored_dir(part.clone()) { return .None } }
+    .Some(path)
+}
+
 /// The one replacement that turns `old` into `new`, cut on character boundaries.
 pub fn span(old: str, new: str) -> (u64, u64, str) {
     let n = std.num.min(old.len(), new.len())
@@ -292,6 +318,14 @@ pub fn Review.propose(mut r: Review, move items: Vec<Item>, origin: Origin, prom
     r.shown = !r.items.is_empty()
     r.notice = ""
     r.y = 0.0
+    r.closed = true
+    r.rev += 1
+}
+
+/// Remembers a change that reached a note.
+pub fn Review.record(mut r: Review, move done: Done) {
+    if r.closed { r.batch.clear(); r.closed = false }
+    r.batch.push(move done)
     r.rev += 1
 }
 
