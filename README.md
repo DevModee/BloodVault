@@ -246,7 +246,7 @@ Each vault starts with **Only what I attach**. Agent and link suggestions need *
 
 ## Optional chat
 
-The **Chat** mode of the same panel talks to Hermes or Grok. Open the speech bubble or press `Ctrl+Shift+J`. Pick Hermes or Grok, type a message and press Enter. **+ Note** attaches a snapshot of the active Markdown buffer, including unsaved edits. **+ Selection** attaches the selected text and its relative path. Remove the attachment with the cross before sending. Replies are plain text. Use **Copy** to paste one where you want it.
+The **Chat** mode of the same panel talks to Hermes or Grok. Open the speech bubble or press `Ctrl+Shift+J`. Pick Hermes or Grok, type a message and press Enter. **+ Note** attaches a snapshot of the active Markdown buffer, including unsaved edits. **+ Selection** attaches the selected text and its relative path. Remove the attachment with the cross before sending. Replies are formatted for reading, and nothing in them runs. Use **Copy** to paste one where you want it.
 
 Set the variables for the process that starts BloodVault. Keep keys outside the vault.
 
