@@ -317,8 +317,30 @@ priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.s
     }
 }
 
+const HERMES_KEY: str = "sk-hermes-test"
+
+/// Linux keeps no keys, so there the key comes from the environment.
+layer KeyEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == vault.keys.env_name(.Hermes) { .Some(HERMES_KEY.clone()) } else { .None }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+priv fn store_key() needs { ui.desktop.CredentialHost } fails { vault.keys.KeyError } {
+    if vault.keys.store_available() { vault.keys.save(.Hermes, HERMES_KEY)? }
+}
+
+priv fn forget_key() needs { ui.desktop.CredentialHost } fails { vault.keys.KeyError } {
+    if vault.keys.store_available() { vault.keys.remove(.Hermes)? }
+}
+
 test "ask panel runs tools, streams text and reports usage over one request at a time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, vault.ai.Transport } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, vault.ai.Transport, KeyEnv } {
         let ix = sample()
         let on = vault.settings.VaultAi { read: true }
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
@@ -326,8 +348,7 @@ test "ask panel runs tools, streams text and reports usage over one request at a
         let raw: i32 = std.os.into_raw(move listener)
         let req1 = ""
         let req2 = ""
-        let _ = try vault.keys.remove(.Hermes)
-        vault.keys.save(.Hermes, "sk-hermes-test")?
+        store_key()?
         scope {
             let server = fork {
                 let l: std.os.Fd = std.os.from_raw(raw)
@@ -393,23 +414,22 @@ test "ask panel runs tools, streams text and reports usage over one request at a
             assert !req1.contains("tomatoes")
             assert req2.contains("<note path=\\\"Garden.md\\\">") && req2.contains("tomatoes")
             assert req2.contains("\"role\":\"tool\"") && req2.contains("call_1")
-                    assert !p.ask.error.contains("sk-hermes-test")
+            assert !p.ask.error.contains("sk-hermes-test")
             assert !p.ask.request("m").contains("sk-hermes-test")
-            vault.keys.remove(.Hermes)?
+            forget_key()?
         }
     }
 }
 
 test "ask retries a busy service once before text and reports errors without raw bodies" {
-    provide { std.sys.Host, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, vault.ai.Transport } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, ui.desktop.CredentialHost.Memory, vault.ai.Transport, KeyEnv } {
         let ix = sample()
         let on = vault.settings.VaultAi { read: true }
         let listener: std.os.Fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 4 })?
         let port: u16 = std.sys.Net.local_port(listener) ?? 0u16
         let raw: i32 = std.os.into_raw(move listener)
         let count: u64 = 0
-        let _ = try vault.keys.remove(.Hermes)
-        vault.keys.save(.Hermes, "sk-hermes-test")?
+        store_key()?
         scope {
             let server = fork {
                 let l: std.os.Fd = std.os.from_raw(raw)
@@ -482,7 +502,7 @@ test "ask retries a busy service once before text and reports errors without raw
             assert busy.ask.draft == "Again" && busy.ask.error == "Stopped waiting. The request may still run."
             busy.reset()
             assert busy.discard && !busy.ai_waiting && busy.ask.turns.is_empty()
-            vault.keys.remove(.Hermes)?
+            forget_key()?
         }
     }
 }
