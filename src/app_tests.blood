@@ -2237,3 +2237,36 @@ test "an agent run stops at its step limit and keeps what it proposed" {
         assert get(root, "A.md")? == "one\n"
     }
 }
+
+test "suggested links are proposed at the cursor and written only after review" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Drip.md", "Irrigation emitters.\n")?
+        put(root, "Filters.md", "Clean the emitters monthly.\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        s.ai = vault.settings.Settings { provider: .Some(.Ollama), ollama_model: "m" }
+        send(mut s, .Idle)
+        send(mut s, .Open { path: "Drip.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        send(mut s, .LinksOpen)
+        assert s.assist.card is .None && s.chat.once_request().is_empty()
+
+        s.ai_vault = vault.settings.VaultAi { read: true }
+        s.tabs[s.active].buf.place(s.tabs[s.active].buf.text.len(), false)
+        send(mut s, .LinksOpen)
+        assert s.chat.once_request().contains("Clean the emitters")
+        answer(mut s, "[{\"path\":\"Filters.md\",\"reason\":\"Same parts.\"}]", "stop")
+        assert s.assist.links.len() == 1
+        send(mut s, .LinksAdd)
+        assert s.assist.error.contains("Tick")
+        send(mut s, .LinksPick(0))
+        send(mut s, .LinksAdd)
+        assert s.assist.card is .None && s.review.shown && s.review.pending() == 1
+        assert get(root, "Drip.md")? == "Irrigation emitters.\n"
+        send(mut s, .ReviewAcceptAll)
+        assert get(root, "Drip.md")? == "Irrigation emitters.\n[[Filters]]"
+    }
+}
