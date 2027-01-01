@@ -231,7 +231,7 @@ static int perform(Chat *job) {
         if (!both) goto out;
         headers = both;
     }
-#define SET(key, value) if (curl_easy_setopt(curl, CURLOPT_##key, value) != CURLE_OK) goto out
+#define SET(key, value) do { if (curl_easy_setopt(curl, CURLOPT_##key, value) != CURLE_OK) goto out; } while (0)
     SET(URL, url);
     if (headers) SET(HTTPHEADER, headers);
     SET(PROXY, "");
