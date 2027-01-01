@@ -16,6 +16,10 @@ pub extern service Js {
     fn canvas_result_len() -> u64 = "bv_canvas_result_len"
     fn canvas_result(mut out: [u8]) -> u64 = "bv_canvas_result"
     fn canvas_clipboard() -> i32 = "bv_canvas_clipboard"
+    fn open_url(url: [u8], tag: i32) -> i32 = "bv_desktop_open_url"
+    fn open_poll() -> i32 = "bv_desktop_open_poll"
+    fn pick_start() -> i32 = "bv_desktop_pick_start"
+    fn pick_poll(mut out: [u8]) -> i32 = "bv_desktop_pick_poll"
 }
 
 /// Where a vault keeps its plugins, one folder each.

@@ -146,6 +146,39 @@ test "opening a vault shows its home note, and links, back and forward move thro
     }
 }
 
+test "opening another vault closes the lists of the one before" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let other = "${tmp.path()}/other"
+        put(other, "Only.md", "One note\n")?
+        let s = start("${tmp.path()}/first")?
+        send(mut s, .Commands)
+        assert s.palette is .Some(_)
+        s.loaded(s.root.clone(), vault.disk.load(s.root)?)
+        assert s.palette is .Some(_)
+        s.loaded(other, vault.disk.load(other)?)
+        assert s.palette is .None
+    }
+}
+
+test "a note asked for before a folder is picked stays in its own vault" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let first = "${tmp.path()}/first"
+        let other = "${tmp.path()}/other"
+        put(other, "Only.md", "One note\n")?
+        let s = start(first)?
+        s.jobs.push(.Today)
+        s.jobs.push(.Picked(other.clone()))
+        send(mut s, .Idle)
+        assert s.root == other && on(s) == "Only.md"
+        assert vault.disk.load(other)?.index.len() == 1
+        assert vault.disk.load(first)?.index.len() == 6
+    }
+}
+
 test "typing marks the note unsaved and Save writes it" {
     provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
@@ -1775,7 +1808,7 @@ test "a star is asked for after some days, later again, and never after an answe
         assert vault.work.star_wanted()
 
         // A browser that does not open leaves the question for the next session.
-        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Unsupported))
+        ui.desktop.MemoryDesktopCtrl.set_next_error(.Some(.Failed { message: "no browser" }))
         send(mut s, .Star(.Open))
         assert s.note_bad && vault.work.star_wanted()
         send(mut s, .Star(.Open))

@@ -216,6 +216,8 @@ pub enum Job {
     History { path: str }
     Recover { path: str, slot: u64 }
     PickFolder
+    /// The folder chosen in a picker that did not block the window.
+    Picked { root: str }
     Load { root: str }
     Read { path: str, fresh: bool, line: Option<u32>, visit: bool }
     Save { path: str, force: bool }
@@ -379,6 +381,10 @@ pub struct State {
     pub h: f32 = 800.0
     pub root: str = ""
     pub loading: bool = false
+    /// The Linux folder picker is open.
+    pub picking: bool = false
+    /// A link was handed to `xdg-open`, which may still fail.
+    pub opening: bool = false
     pub ix: vault.index.Index = vault.index.build([], [])
     /// Grows whenever `ix` changes.
     pub ix_rev: u64 = 1
@@ -963,6 +969,10 @@ pub fn State.loaded(mut s: State, root: str, move got: vault.disk.Loaded) {
     s.filter = .None
     s.find = .None
     s.dialog = .None
+    // Its rows belong to the vault before, plugin commands included.
+    s.palette = .None
+    s.month = .None
+    s.zoomed = .None
     s.graph = .None
     s.tasks = .None
     s.tree_y = 0.0

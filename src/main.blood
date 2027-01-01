@@ -75,8 +75,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
     vault.work.load_ai(mut s)
     if vault.work.window_size_kept() is .Some((w, h)) { s.w = w; s.h = h }
     s.light = vault.work.light_kept()
-    // Web links do not open on Linux yet, so the button would only fail there.
-    s.star = !std.os.linux() && vault.work.star_wanted()
+    s.star = vault.work.star_wanted()
     s.mac = !std.os.windows() && !std.os.linux()
     if !root.is_empty() {
         s.loading = true
@@ -166,7 +165,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
         if idle.redraw(now_ms) { dirty = true }
         if dirty { r.invalidate_all(); r.wake_now() }
         // Look more often while there is text to write.
-        r.set_idle_wait_ms(if s.chat.waiting || s.chat.ai_waiting { 120 } else if s.unsaved_mark() != 0 { 200 } else if !idle.checked { 500 } else { 2000 })
+        r.set_idle_wait_ms(if s.chat.waiting || s.chat.ai_waiting || s.picking || s.opening { 120 } else if s.unsaved_mark() != 0 { 200 } else if !idle.checked { 500 } else { 2000 })
         if s.done { r.request_quit() }
     }
     vault.ai.Transport.drop()

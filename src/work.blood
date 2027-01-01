@@ -281,10 +281,35 @@ pub fn star_wanted() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     false
 }
 
-priv fn star(mut s: vault.app.State, reply: vault.app.StarReply) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host } {
+/// What `xdg-open` was given, to tell which one failed.
+const LINK: i32 = 1
+const STAR: i32 = 2
+
+/// Prefer the desktop host. On Linux it cannot open links yet, so `xdg-open` does, and
+/// `poll_links` hears about a failure.
+priv fn open_url(mut s: vault.app.State, url: str, tag: i32) needs { ui.desktop.Host, vault.plugins.Js } fails { ui.desktop.Error } {
+    ui.desktop.open_url(url) catch { err => {
+        if !std.os.linux() || err != .Unsupported { fail err }
+        if vault.plugins.Js.open_url(std.bytes.of_str(url).view_of(), tag) != 0 { fail .Failed { message: "xdg-open could not start" } }
+        s.opening = true
+    } }
+}
+
+/// Returns whether a link failed to open.
+priv fn poll_links(mut s: vault.app.State) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.plugins.Js } {
+    let failed = vault.plugins.Js.open_poll()
+    if failed < 0 { s.opening = false }
+    if failed <= 0 { return false }
+    // If the page did not open, the next session asks again.
+    if failed & STAR != 0 { let _ = keep_star("${today()}") }
+    s.say("The browser could not open that link: xdg-open failed", true)
+    true
+}
+
+priv fn star(mut s: vault.app.State, reply: vault.app.StarReply) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, ui.desktop.Host, vault.plugins.Js } {
     if reply == .Open {
         // If the page did not open, the next session asks again.
-        ui.desktop.open_url(vault.app.REPOSITORY) catch { err => { s.say("The browser could not open that link: $err", true); return } }
+        open_url(mut s, vault.app.REPOSITORY, STAR) catch { err => { s.say("The browser could not open that link: $err", true); return } }
     }
     let _ = keep_star(if reply == .Later { "${today() + STAR_AGAIN}" } else { "never" })
 }
@@ -505,6 +530,29 @@ pub fn restore(mut s: vault.app.State, session: str) needs { std.sys.Fs, std.sys
     s.front(front)
 }
 
+/// The Linux picker is a dialog of the desktop portal, answered while the window goes on.
+priv fn start_picker(mut s: vault.app.State) needs { vault.plugins.Js } {
+    if s.picking { s.say("The folder picker is already open"); return }
+    s.picking = vault.plugins.Js.pick_start() == 0
+    if !s.picking { s.say("The folder picker could not open", true) }
+}
+
+/// Returns whether the picker was answered.
+priv fn poll_picker(mut s: vault.app.State) -> bool needs { vault.plugins.Js } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let out: [u8] = buf.slice_mut(0, 4096)
+    let n = vault.plugins.Js.pick_poll(mut out)
+    if n == 0 { return false }
+    s.picking = false
+    if n > 0 {
+        // Notes edited while the dialog was open are written before the vault changes.
+        s.autosave()
+        s.jobs.push(.Picked(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])))
+    } else if n == -2 { s.say("The folder picker did not work. It needs xdg-desktop-portal with a file chooser", true) }
+    else if n == -3 { s.say("The folder picker closed and no folder was chosen") }
+    true
+}
+
 /// Runs every queued job. Returns whether there were any.
 pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, vault.plugins.Js } {
     for slot in std.mem.replace(mut s.dropped, []) { let _ = ui.WindowHost.release_image(host, slot) }
@@ -513,7 +561,9 @@ pub fn run(mut s: vault.app.State, host: u64) -> bool needs { std.sys.Fs, std.sy
         let date = "${now.date}"
         if s.date_key != date { s.date_key = date; s.ix_rev += 1 }
     }
-    if s.jobs.is_empty() { return false }
+    let picked = s.picking && poll_picker(mut s)
+    let failed = s.opening && poll_links(mut s)
+    if s.jobs.is_empty() { return picked || failed }
     // A job may queue another, such as picking a folder and then reading it.
     while !s.jobs.is_empty() {
         // Release pictures evicted by the jobs before, so a new image can take the slot.
@@ -544,9 +594,15 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .PickFolder => {
             if s.dirty_tabs() > 0 { s.say("Save your changes before opening another folder", true); return }
             let opts = ui.desktop.OpenFileOptions { title: .Some("Open a folder of notes"), can_choose_files: false, can_choose_directories: true }
-            let picked = ui.desktop.open_files(opts) catch { err => { s.say("The folder picker could not open: $err", true); .None } }
+            let picked = ui.desktop.open_files(opts) catch { err => {
+                if std.os.linux() && err == .Unsupported { start_picker(mut s) } else { s.say("The folder picker could not open: $err", true) }
+                .None
+            } }
             if picked is .Some(paths) && paths.len() > 0 { load(mut s, paths[0]) }
         }
+        // What the jobs before it queued is still for the old vault.
+        .Picked(root) => if !s.jobs.is_empty() { s.jobs.push(.Picked(root.clone())) }
+            else if s.dirty_tabs() > 0 { s.say("Save your changes before opening another folder", true) } else { load(mut s, root) }
         .Load(root) => {
             let (folder, note) = launch_target(root)
             load(mut s, folder)
@@ -641,7 +697,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         }
         .Url(url) => {
             if !vault.path.is_web_url(url) { return }
-            ui.desktop.open_url(url) catch { err => s.say("The browser could not open that link: $err", true) }
+            open_url(mut s, url, LINK) catch { err => s.say("The browser could not open that link: $err", true) }
         }
         .Copy(text) => if !ui.engine.host_clipboard_write(host, text) { s.say("The clipboard is busy, nothing was copied", true) }
         .Paste => {

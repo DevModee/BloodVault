@@ -243,7 +243,7 @@ Attachments are limited to 32 KiB each. A chat holds up to 40 replies and each r
 
 On 64-bit Windows, download `bloodvault.exe` from the [latest release](https://github.com/DevModee/BloodVault/releases/latest) to run it directly, or use the [installer](#windows-installation-and-automatic-updates) for a Start menu shortcut. Both update automatically by default. The file is unsigned, so SmartScreen may warn the first time. Its SHA-256 is in the release.
 
-The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. On Linux the folder picker and web links do not work yet, so give the folder on the command line.
+The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. On Linux the folder picker needs `xdg-desktop-portal` with a file chooser backend, and web links need `xdg-open`. Without a portal, give the folder on the command line.
 
 ### Portable Windows updates
 
@@ -277,7 +277,7 @@ In dark mode, vaults with the `aeros-editorial` snippet enabled in Obsidian use 
 
 ## Build
 
-You need Blood 0.0.27, and Clang and LLD 22 for the UI package, the plugin engine and the native file creation time helper. Chat uses WinHTTP on Windows and libcurl on macOS and Linux. On Ubuntu, install `libcurl4-openssl-dev` to build.
+You need Blood 0.0.27, and Clang and LLD 22 for the UI package, the plugin engine and the native file creation time helper. Chat uses WinHTTP on Windows and libcurl on macOS and Linux. On Ubuntu, install `libcurl4-openssl-dev` and `libdbus-1-dev` to build.
 
 ```sh
 blood build -o dist/bloodvault.exe
