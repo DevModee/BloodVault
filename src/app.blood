@@ -1624,7 +1624,12 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
         .ChatAttach(selection) => if !s.tabs.is_empty() && !s.chat.busy() {
             let i = s.active
             let path = s.active_path()
-            if selection {
+            // The note itself decides, so a selection of an excluded note stays out too.
+            if vault.settings.excluded(path, s.tabs[i].buf.text, s.ai_vault.excluded) {
+                s.chat.attach("", "")
+                if s.chat.mode == .Chat { s.chat.active.error = "This note is excluded from AI." }
+                else { s.chat.ask.error = "This note is excluded from AI." }
+            } else if selection {
                 let text = if s.tabs[i].mode != .Read && s.tabs[i].buf.has_selection() { s.tabs[i].buf.selected() } else { s.picked_text() }
                 s.chat.attach("Selection from $path", text)
                 if text.is_empty() {

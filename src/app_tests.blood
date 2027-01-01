@@ -1784,3 +1784,30 @@ test "a star is asked for after some days, later again, and never after an answe
         assert !vault.work.star_wanted()
     }
 }
+
+test "a note marked ai false cannot be attached, whole or in part" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Secret.md", "---\nai: false\n---\nthe hidden plan\n")?
+        let s = vault.app.State.new()
+        s.loaded(root, vault.disk.load(root)?)
+        send(mut s, .Idle)
+        send(mut s, .ToggleChat)
+        send(mut s, .SetMode(.Write))
+        for mode in [vault.chat.Mode.Ask, vault.chat.Mode.Chat] {
+            send(mut s, .ChatMode(mode))
+            send(mut s, .ChatAttach(false))
+            assert s.chat.active.attachment.is_empty() && s.chat.ask.attachment.is_empty()
+            let i = s.active
+            let at = s.tabs[i].buf.text.find("hidden") ?? 0
+            s.tabs[i].buf.place(at, false)
+            s.tabs[i].buf.place(at + 6, true)
+            send(mut s, .ChatAttach(true))
+            assert s.chat.active.attachment.is_empty() && s.chat.ask.attachment.is_empty()
+            let shown = if mode == .Chat { s.chat.active.error.clone() } else { s.chat.ask.error.clone() }
+            assert shown == "This note is excluded from AI."
+        }
+    }
+}

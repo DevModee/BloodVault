@@ -134,6 +134,8 @@ pub fn Session.submit(mut s: Session, ix: vault.index.Index, vault_ai: vault.set
             || (existing.is_empty() && vault.settings.ai_false(label))
             || (!existing.is_empty() && vault.settings.excluded(existing, text, vault_ai.excluded))
             || (existing.is_empty() && path.contains("/") && vault.settings.dot_folder(path))
+            // A selection does not carry the frontmatter, so the note itself is checked too.
+            || (note_for(ix, path) is .Some(n) && vault.settings.excluded(existing, ix.notes[n.to_u64()].text, vault_ai.excluded))
         if blocked { s.error = "This note is excluded from AI."; return false }
     }
     let caption = if label.is_empty() { draft.clone() } else { "$draft\n+ $label" }
@@ -212,16 +214,10 @@ pub fn Session.add_usage(mut s: Session, usage: vault.ai.Usage) {
 /// Drops the question being asked and restores the draft. Notes marked as sent in this turn
 /// leave the sent and read lists again.
 pub fn Session.fail(mut s: Session, message: str) {
-    if !s.turns.is_empty() { try { let _ = s.turns.pop()? } catch { NotFound {} => {} } }
-    while s.messages.len() > s.mark {
-        try { let _ = s.messages.pop()? } catch { NotFound {} => break }
-    }
-    while s.sent.len() > s.sent_mark {
-        try { let _ = s.sent.pop()? } catch { NotFound {} => break }
-    }
-    while s.read.len() > s.read_mark {
-        try { let _ = s.read.pop()? } catch { NotFound {} => break }
-    }
+    if !s.turns.is_empty() { s.turns.truncate(s.turns.len() - 1) }
+    s.messages.truncate(s.mark)
+    s.sent.truncate(s.sent_mark)
+    s.read.truncate(s.read_mark)
     s.error = message.clone()
     s.rev += 1
 }
