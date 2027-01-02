@@ -20,6 +20,11 @@ pub struct Release {
 /// The last versions, newest first. The first one is this build.
 pub fn releases() -> Vec<Release> {
     [
+        Release { version: "0.9.4", day: "January 2", title: "Safer notes", notes: [
+            Note { title: "Bases stay open", about: "A quote after a letter such as ă no longer closes the app." }
+            Note { title: "Moves wait for the text you saw", about: "A selection or a delete does not follow a file that changed meanwhile." }
+            Note { title: "Tags, tasks and names", about: "Indented code stays as it is, and decomposed names find their files." }
+        ] }
         Release { version: "0.9.3", day: "January 2", title: "Boards that keep up", notes: [
             Note { title: "Cards follow their file", about: "Rename or move a note or folder, and Canvas boards point to the new place." }
             Note { title: "Older Linux systems", about: "It now runs on Ubuntu 22.04 and systems of its age." }
@@ -43,9 +48,6 @@ pub fn releases() -> Vec<Release> {
         Release { version: "0.7.8", day: "December 31", title: "Code blocks in full", notes: [
             Note { title: "The first line is back", about: "It was left blank next to the copy button." }
             Note { title: "Inline code stays inside the margin", about: "Table cells get the room they need too." }
-        ] }
-        Release { version: "0.7.7", day: "December 31", title: "Search past the accents", notes: [
-            Note { title: "lodz finds \u{141}\u{f3}d\u{17a}", about: "File names and links keep their letters.", command: "open", label: "Search" }
         ] }
     ]
 }
