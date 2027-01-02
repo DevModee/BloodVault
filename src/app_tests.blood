@@ -1263,6 +1263,70 @@ test "a canvas with more than 200 images keeps its earlier picture requests" {
     assert s.pictures[255].path == "image-255.png"
 }
 
+test "renaming a note updates its canvas cards and an open board" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let src = "{\"mine\":1,\r\n\"nodes\":[{\"id\":\"a\",\"type\":\"file\",\"file\":\"Home.md\",\"subpath\":\"#Plan\",\"x\":0,\"y\":0,\"width\":200,\"height\":100}],\"edges\":[]}"
+        put(root, "Home.md", "# Plan")?
+        put(root, "A.md", "[[Home]]")?
+        put(root, "Board.canvas", src)?
+        put(root, "Broken.canvas", "{\"nodes\":[{\"file\":\"Home.md\"")?
+        let s = start(root)?
+        send(mut s, .Open { path: "Board.canvas", fresh: false, line: .None })
+        send(mut s, .Open { path: "Home.md", fresh: true, line: .None })
+        send(mut s, .Rename)
+        send(mut s, .Name("New"))
+        send(mut s, .NameOk)
+        assert get(root, "A.md")? == "[[New]]"
+        assert get(root, "Board.canvas")? == src.replace("Home.md", "New.md")
+        assert get(root, "Broken.canvas")? == "{\"nodes\":[{\"file\":\"Home.md\""
+        // A.md, work/Plan.md and the card.
+        assert s.note == "Moved, 3 links updated"
+        let i = s.tab_of("Board.canvas") ?? 99
+        assert s.tabs[i].canvas is .Some(b) && b.nodes[0].file == "New.md" && !s.tabs[i].dirty
+    }
+}
+
+test "renaming a folder updates cards, also on a board inside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let src = "{\"nodes\":[{\"id\":\"a\",\"type\":\"file\",\"file\":\"foto/plan.png\",\"x\":0,\"y\":0,\"width\":200,\"height\":100},{\"id\":\"b\",\"type\":\"file\",\"file\":\"Other.md\",\"x\":0,\"y\":0,\"width\":200,\"height\":100}],\"edges\":[]}"
+        put(root, "Other.md", "o")?
+        put(root, "foto/plan.png", "p")?
+        put(root, "foto/In.canvas", src)?
+        put(root, "Board.canvas", src)?
+        let s = start(root)?
+        send(mut s, .FolderEdit("foto"))
+        send(mut s, .FolderName("poze"))
+        send(mut s, .FolderOk)
+        assert get(root, "Board.canvas")? == src.replace("foto/", "poze/")
+        assert get(root, "poze/In.canvas")? == src.replace("foto/", "poze/")
+    }
+}
+
+test "a board changed by another program is read again before a rename" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Home.md", "x")?
+        put(root, "Board.canvas", "{\"nodes\":[]}")?
+        let s = start(root)?
+        send(mut s, .Open { path: "Board.canvas", fresh: false, line: .None })
+        send(mut s, .Open { path: "Home.md", fresh: true, line: .None })
+        let later = "{\"nodes\":[{\"id\":\"z\",\"type\":\"file\",\"file\":\"Home.md\",\"x\":5,\"y\":0,\"width\":200,\"height\":100}],\"more\":true}"
+        put(root, "Board.canvas", later)?
+        send(mut s, .Rename)
+        send(mut s, .Name("New"))
+        send(mut s, .NameOk)
+        assert get(root, "Board.canvas")? == later.replace("Home.md", "New.md")
+    }
+}
+
 test "canvas selection edits and deletes persist immediately and keep metadata" {
     provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?

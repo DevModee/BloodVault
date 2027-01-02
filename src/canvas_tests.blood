@@ -176,3 +176,22 @@ test "deletion keeps unrelated edges and their exact extension data" {
         assert got == "{\"edges\":[$keep],\"nodes\":[{\"id\":\"b\"},{\"id\":\"c\"}]}"
     }
 }
+
+test "moved files change only their own paths in a canvas" {
+    let src = "{ \"extra\": {\"file\":\"foto/a.png\",\"n\":12345678901234567890},\n\t\"nodes\":[\n\t\t{\"id\":\"a\",\"type\":\"file\",\"file\":\"foto/a.png\",\"x\":0.50,\"mine\":[1,{\"file\":\"foto/a.png\"}]},\n\t\t{\"id\":\"g\",\"type\":\"group\",\"background\":\"foto\\/b \\\"1\\\".png\"},\n\t\t{\"id\":\"t\",\"type\":\"text\",\"text\":\"foto/a.png ] }\",\"file\":\"foto/a.png\"},\n\t\t{\"id\":\"o\",\"type\":\"file\",\"file\":\"fotografii/a.png\"}\n\t],\n\t\"edges\":[] }\n"
+    let (text, count) = vault.canvas.move_files(src, [], "foto", "poze/noi")
+    assert count == 2
+    assert text == src.replace("\"type\":\"file\",\"file\":\"foto/a.png\"", "\"type\":\"file\",\"file\":\"poze/noi/a.png\"").replace("foto\\/b ", "poze/noi/b ")
+    assert vault.canvas.move_files(text, [], "foto", "poze/noi") == (text.clone(), 0)
+    assert vault.canvas.move_files("{\"nodes\":{}}", [], "foto", "poze").1 == 0
+    assert vault.canvas.move_files("not json", [], "foto", "poze").1 == 0
+}
+
+test "a canvas path is matched in any accent form but never to another file" {
+    let card = "{\"nodes\":[{\"id\":\"a\",\"type\":\"file\",\"file\":\"\u{219}antier/Plan.md\"}]}"
+    assert vault.canvas.move_files(card, [], "s\u{326}antier", "Casa").0.contains("\"Casa/Plan.md\"")
+    assert vault.canvas.move_files(card, [], "s\u{326}antier/Plan.md", "Casa.md").0.contains("\"Casa.md\"")
+    assert vault.canvas.move_files(card, [], "santier", "Casa").1 == 0
+    // Two files may differ only by case where the disk allows it.
+    assert vault.canvas.move_files(card, ["\u{219}antier/Plan.md"], "\u{219}antier/plan.md", "Casa.md").1 == 0
+}

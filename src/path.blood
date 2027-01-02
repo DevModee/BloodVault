@@ -212,6 +212,26 @@ pub fn moved(path: str, from: str, to: str) -> str {
     path.clone()
 }
 
+/// Where a canvas path leads after the move, or `.None` when it stays. Obsidian writes composed
+/// accents even when the name on disk is decomposed, so names are compared as links are.
+pub fn moved_card(path: str, files: Vec<str>, from: str, to: str) -> Option<str> {
+    let dest = moved(path, from, to)
+    if dest != path { return .Some(dest) }
+    if files.contains(path) { return .None }
+    let parts = std.bytes.count_byte(from, '/')
+    let end: u64 = 0
+    while end < path.len() {
+        if path.byte(end) == '/' {
+            if parts == 0 { break }
+            parts -= 1
+        }
+        end += 1
+    }
+    if parts > 0 || vault.scan.name_key(path[0..end].clone()) != vault.scan.name_key(from) { return .None }
+    let next = "$to${path[end..path.len()]}"
+    if next == path { .None } else { .Some(next) }
+}
+
 /// Resolve parent segments against a vault path, never against the host filesystem.
 pub fn relative(home: str, name: str) -> Option<str> {
     let base = home.clone()
