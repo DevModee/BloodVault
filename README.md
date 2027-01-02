@@ -16,9 +16,11 @@ A native app for folders of Markdown notes, written in [Blood](https://github.co
 
 If BloodVault is useful to you, consider [giving it a star on GitHub](https://github.com/DevModee/BloodVault) ⭐ It helps other people find it.
 
-You can also [support BloodVault on Patreon](https://www.patreon.com/devmatias) to help me spend more time on development and testing.
-
 </div>
+
+<p align="center">
+  <a href="https://www.patreon.com/devmatias"><img src="https://raw.githubusercontent.com/DevModee/DevModee/main/assets/cards/patreon-en.png" width="480" alt="Support my work on Patreon"></a>
+</p>
 
 ## What it does
 
