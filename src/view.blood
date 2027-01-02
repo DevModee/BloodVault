@@ -288,7 +288,7 @@ priv fn news(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     v.row_ix(i, ui.Box { w: fixed(wide), h: fixed(44.0), align: .Center, justify: .End }) { mut v =>
                         let title = fit(mut v, n.title, room, 14.0, 1)
                         put(mut v, title, 0.0, 14.0, room, 14.0, 1, th.text)
-                        let about = fit(mut v, n.about, room, 12.5, 0)
+                        let about = fit(mut v, n.about.replace("Ctrl+P", s.key_name("Ctrl+P")), room, 12.5, 0)
                         put(mut v, about, 0.0, 32.0, room, 12.5, 0, th.muted)
                         if button { choice(th, mut v, "try", n.label, 84.0, 28.0, true, .NewsTry(n.command.clone())) }
                     }
