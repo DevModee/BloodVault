@@ -23,6 +23,7 @@ pub fn releases() -> Vec<Release> {
         Release { version: "0.9.2", day: "January 2", title: "See what changed", notes: [
             Note { title: "This screen", about: "It opens once after an update. Ctrl+P brings it back." }
             Note { title: "Drawn in Blood, like the rest", about: "Move over the pixels, or click them. Nothing is downloaded." }
+            Note { title: "Runs on older processors", about: "It closed at the start on PCs without AVX2." }
         ] }
         Release { version: "0.9.1", day: "January 1", title: "Answers you can read", notes: [
             Note { title: "Formatted AI answers", about: "Bold, lists, tables and code. Nothing in an answer runs.", command: "chat", label: "Open AI" }

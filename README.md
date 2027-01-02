@@ -295,6 +295,8 @@ Attachments are limited to 32 KiB each. A chat holds up to 40 replies and each r
 
 On 64-bit Windows, download `bloodvault.exe` from the [latest release](https://github.com/DevModee/BloodVault/releases/latest) to run it directly, or use the [installer](#windows-installation-and-automatic-updates) for a Start menu shortcut. Both update automatically by default. The file is unsigned, so SmartScreen may warn the first time. Its SHA-256 is in the release.
 
+Windows and Linux builds need a 64-bit processor with SSE4.2, which is most of them since 2009.
+
 The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. Linux also has an AppImage: make it executable and run it. It uses the graphics, font and network libraries of your system. On Linux the folder picker needs `xdg-desktop-portal` with a file chooser backend, and web links need `xdg-open`. Without a portal, give the folder on the command line.
 
 ### Portable Windows updates
