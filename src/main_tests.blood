@@ -36,3 +36,7 @@ test "a note or folder opens the window" {
     assert parse(["--benhc", "v"]) is .Wrong { why: _ }
     assert parse(["a", "b"]) is .Wrong { why: _ }
 }
+
+test "what's new starts at this version" {
+    assert vault.news.releases()[0].version == VERSION
+}

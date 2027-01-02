@@ -1,7 +1,7 @@
 /// BloodVault: `bloodvault [FOLDER|NOTE.md|NOTE.markdown]` opens a window, `bloodvault --bench FOLDER` measures without one.
 namespace vault
 
-priv const VERSION: str = "0.9.1"
+priv const VERSION: str = "0.9.2"
 priv const USAGE: str = "usage: bloodvault [FOLDER|NOTE.md|NOTE.markdown]\n       bloodvault --bench FOLDER [QUERY ...]\n       bloodvault --version\n"
 
 @derive(Copy, Eq, Show)
@@ -9,6 +9,10 @@ priv enum Win { Main }
 
 priv extern service Radeon {
     fn cpu_ms() -> i64 = "bv_radeon_cpu_ms"
+}
+
+priv extern service Motion {
+    fn still() -> i32 = "bv_motion_still"
 }
 
 priv extern service Portable {
@@ -65,7 +69,7 @@ priv fn shell(s: vault.app.State, mut sh: ui.app.Shell<Win, vault.app.Msg>) {
     sh.on_change { info => .Window { w: info.w, h: info.h } }
 }
 
-priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, vault.plugins.Js, Radeon, vault.ai.Transport } {
+priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.tasks.Tasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host, ui.desktop.CredentialHost, vault.plugins.Js, Radeon, Motion, vault.ai.Transport } {
     let r = ui.app.Runner.open<Win, vault.app.Msg>()
     r.font(vault.page.ITALIC, "SegoeUI-Italic")
     r.font(vault.page.BOLD_ITALIC, "SegoeUI-BoldItalic")
@@ -76,6 +80,8 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
     vault.work.load_ai(mut s)
     if vault.work.window_size_kept() is .Some((w, h)) { s.w = w; s.h = h }
     s.light = vault.work.light_kept()
+    s.news.still = Motion.still() != 0
+    vault.work.load_news(mut s, root)
     s.star = vault.work.star_wanted()
     s.mac = !std.os.windows() && !std.os.linux()
     if !root.is_empty() {
@@ -135,6 +141,7 @@ priv fn window(root: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, 
         }
         // While the graph is settling, every frame moves it on.
         if s.animate() { dirty = true }
+        if s.news.step(clock.elapsed_ns() / 1000000) { dirty = true }
         // Wait until resizing settles before writing, and flush on exit below.
         if s.w >= 720.0 && s.h >= 420.0 && (s.w != last_w || s.h != last_h) {
             last_w = s.w
@@ -236,9 +243,9 @@ pub fn main() -> u8 {
                     vault.work.tidy(std.sys.Fs.resolve(folder) catch { std.sys.IoError { .. } => folder.clone() })
                 }
                 let status = if std.os.windows() {
-                    provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, vault.ai.Transport, vault.keys.Native, vault.keys.Store.Windows } { window(root) }
+                    provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, Motion, vault.ai.Transport, vault.keys.Native, vault.keys.Store.Windows } { window(root) }
                 } else {
-                    provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, vault.ai.Transport, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } { window(root) }
+                    provide { ui.WindowHost, ui.desktop.Host.Live, vault.plugins.Js, Radeon, Motion, vault.ai.Transport, ui.desktop.KeychainSys, ui.desktop.CredentialHost.Live } { window(root) }
                 }
                 if status == 0 && std.os.windows() { provide { Portable } { let _ = Portable.update() } }
                 status
