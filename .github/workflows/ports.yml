@@ -74,6 +74,8 @@ jobs:
           raw anomalyco/blood "UNICODE-LICENSE.txt?ref=v0.0.27" > "$licenses/Unicode.txt"
           raw gfx-rs/wgpu-native "LICENSE.MIT?ref=v29.0.1.1" > "$licenses/wgpu-native.txt"
           bash tools/build-appimage.sh "$licenses" dist/BloodVault-x86_64.AppImage
+          # As if an older version had run here, so the picture shows what is new.
+          echo 0.0.1 > "$HOME/.config/BloodVault/version.txt"
           xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
             dist/BloodVault-x86_64.AppImage --appimage-extract-and-run "$RUNNER_TEMP/Notes" &
             timeout 30s xdotool search --sync --onlyvisible --name "Notes.*BloodVault"; code=$?
