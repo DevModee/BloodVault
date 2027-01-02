@@ -20,6 +20,10 @@ pub struct Release {
 /// The last versions, newest first. The first one is this build.
 pub fn releases() -> Vec<Release> {
     [
+        Release { version: "0.9.3", day: "January 2", title: "Boards that keep up", notes: [
+            Note { title: "Cards follow their file", about: "Rename or move a note or folder, and Canvas boards point to the new place." }
+            Note { title: "Older Linux systems", about: "It now runs on Ubuntu 22.04 and systems of its age." }
+        ] }
         Release { version: "0.9.2", day: "January 2", title: "See what changed", notes: [
             Note { title: "This screen", about: "It opens once after an update. Ctrl+P brings it back." }
             Note { title: "Drawn in Blood, like the rest", about: "Move over the pixels, or click them. Nothing is downloaded." }
@@ -42,9 +46,6 @@ pub fn releases() -> Vec<Release> {
         ] }
         Release { version: "0.7.7", day: "December 31", title: "Search past the accents", notes: [
             Note { title: "lodz finds \u{141}\u{f3}d\u{17a}", about: "File names and links keep their letters.", command: "open", label: "Search" }
-        ] }
-        Release { version: "0.7.6", day: "December 31", title: "Updates on their own", notes: [
-            Note { title: "Portable copies update on Windows", about: "They check when you close the app, and verify what they download." }
         ] }
     ]
 }
