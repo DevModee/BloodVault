@@ -62,3 +62,17 @@ test "unresolved links keep letters distinct even when search folds them" {
     assert vault.dql.run(ix, "LIST FROM [[Łuk]]").rows.len() == 1
     assert vault.dql.run(ix, "LIST FROM [[luk]]").rows.is_empty()
 }
+
+test "contains on a one-item list and file.ext of a .markdown note" {
+    let ix = vault.index.build([
+        vault.index.Note.new("A.md", "---\nteam: [Ana]\n---\n"),
+        vault.index.Note.new("B.md", "---\nteam: [Ana, Dan]\n---\n"),
+        vault.index.Note.new("C.markdown", "hello"),
+    ], [])
+    assert vault.dql.run(ix, "LIST WHERE contains(team, \"An\")").rows.is_empty()
+    assert vault.dql.run(ix, "LIST WHERE contains(team, \"Ana\")").rows.len() == 2
+    let e = vault.dql.run(ix, "TABLE file.ext")
+    let seen = ""
+    for r in e.rows { if ix.notes[r.id.to_u64()].path == "C.markdown" { seen = r.cells[1].clone() } }
+    assert seen == "markdown"
+}

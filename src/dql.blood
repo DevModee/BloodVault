@@ -274,7 +274,7 @@ priv fn field(ix: vault.index.Index, fields: Vec<vault.scan.Field>, r: Row, key:
     if key == "file.name" || key == "file.link" { return val(note.name) }
     if key == "file.path" { return val(note.path) }
     if key == "file.folder" { return val(vault.path.folder(note.path)) }
-    if key == "file.ext" { return val("md") }
+    if key == "file.ext" { return val(if vault.path.extension_len(note.path) == 9 { "markdown" } else { "md" }) }
     if key == "file.size" { return val("${note.bytes}") }
     if key == "file.ctime" && note.created is .Some(at) { return val("$at") }
     if key == "file.cday" && note.created is .Some(at) { return val("${at.date}") }
@@ -328,7 +328,7 @@ priv fn field(ix: vault.index.Index, fields: Vec<vault.scan.Field>, r: Row, key:
     v.list = false
     for f in fields {
         if std.text.lower(f.key).replace(" ", "-") == want {
-            if found || f.value.contains(", ") { v.list = true }
+            if found || f.list || f.value.contains(", ") { v.list = true }
             add(mut v, f.value)
             found = true
         }
