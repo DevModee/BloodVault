@@ -10,6 +10,8 @@ test "task boxes are found outside code and frontmatter" {
     assert got[2].text == "quoted"
     assert vault.tasks.shown(got[0].text) == "one two"
     assert vault.tasks.shown("**bold** and `code`") == "bold and code"
+    assert vault.tasks.of("    - [ ] demo\n").is_empty()
+    assert vault.tasks.of("- item\n    - [ ] nested\n").len() == 1
 }
 
 test "a task is only flipped while its line still says the same" {

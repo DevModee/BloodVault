@@ -20,6 +20,14 @@ pub fn moved(tag: str, from: str, to: str) -> Option<str> {
     .Some("$to/${std.text.join(parts[levels..parts.len()].to_vec(), "/")}")
 }
 
+priv fn unquote(raw: str) -> str {
+    let n = raw.len()
+    if n >= 2 && ((raw.starts_with("\"") && raw.ends_with("\"")) || (raw.starts_with("'") && raw.ends_with("'"))) {
+        return raw[1..n - 1].clone()
+    }
+    raw.clone()
+}
+
 /// The tags of the frontmatter, as spans without their `#`.
 priv fn in_front(text: str, stop: u64) -> Vec<(u64, u64)> {
     let out: Vec<(u64, u64)> = []
@@ -32,13 +40,13 @@ priv fn in_front(text: str, stop: u64) -> Vec<(u64, u64)> {
         let nested = row.starts_with(" ") || row.starts_with("\t") || row.starts_with("-")
         if !nested && row.contains(":") {
             let colon = std.bytes.find_byte(text, at, end, ':')
-            let key = std.text.ascii_lower_str(text[at..colon].trim())
+            let key = std.text.ascii_lower_str(unquote(text[at..colon].trim()))
             ours = key == "tags" || key == "tag"
             i = colon + 1
         } else if !nested && !row.trim().is_empty() { ours = false }
         while ours && i < end {
             let b = text.byte(i)
-            if b == '#' && (i + 1 == end || text.byte(i + 1) == ' ') { break }
+            if b == '#' && (i == at || text.byte(i - 1) == ' ' || text.byte(i - 1) == '\t') { break }
             if !vault.scan.is_tag_byte(b) || (b == '-' && (i + 1 == end || text.byte(i + 1) == ' ')) { i += 1; continue }
             let from = i
             while i < end && vault.scan.is_tag_byte(text.byte(i)) { i += 1 }

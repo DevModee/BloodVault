@@ -15,6 +15,12 @@ test "tags of the frontmatter are renamed in every way they are written" {
     assert renamed("---\ntags: [work, \"work/a\", worker]\ntitle: work\n---\n#work") == "3 ---\ntags: [job/main, \"job/main/a\", worker]\ntitle: work\n---\n#job/main"
     assert renamed("---\ntags:\n  - work # work\n- other\naliases:\n  - work\ntag: '#work'\n---\n") == "2 ---\ntags:\n  - job/main # work\n- other\naliases:\n  - work\ntag: '#job/main'\n---\n"
     assert renamed("---\ntags: work, home\n---\n") == "1 ---\ntags: job/main, home\n---\n"
+    assert renamed("---\n\"tags\": [work]\n---\n", "work", "job") == "1 ---\n\"tags\": [job]\n---\n"
+    assert renamed("---\ntags: [work] #work log\n---\n", "work", "job") == "1 ---\ntags: [job] #work log\n---\n"
+}
+
+test "indented code keeps its tags when a tag is renamed" {
+    assert renamed("#work\n\n    #work\n", "work", "job") == "1 #job\n\n    #work\n"
 }
 
 test "names that cannot be tags are refused" {

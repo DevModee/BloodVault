@@ -10,6 +10,8 @@ test "moving a multiline card there and back preserves every byte including sett
     assert again.reorder(moved, 1, 1, 0, 0) == .Some(text.clone())
     assert b.reorder(text, 0, 0, 0, 1) is .None
     assert vault.kanban.read("## Not a board\n- [ ] item") is .None
+    let link = vault.kanban.read("---\nkanban-plugin: board\n---\n\n## Todo\n\n- [x](B.md)\n") ?? vault.kanban.Board {}
+    assert link.lanes.len() == 1 && link.lanes[0].cards.is_empty()
 }
 
 test "a card can move into an empty lane without a trailing newline" {

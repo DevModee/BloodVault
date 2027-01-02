@@ -61,8 +61,10 @@ pub fn read(text: str) -> Option<Board> {
         let count = b.lanes[i].cards.len()
         if line.starts_with("- [") || line.starts_with("* [") || line.starts_with("+ [") {
             if line.len() < 5 || line.byte(4) != ']' { continue }
+            if line.len() > 5 && line.byte(5) != ' ' { continue }
             let state = line.byte(3)
-            b.lanes[i].cards.push(Card { a, b: next, box: a + 2, done: state == 'x' || state == 'X', text: line[5..line.len()].trim() })
+            let rest = if line.len() > 5 { line[6..line.len()].trim() } else { "" }
+            b.lanes[i].cards.push(Card { a, b: next, box: a + 2, done: state == 'x' || state == 'X', text: rest })
             b.lanes[i].end = next
         } else if count > 0 && (line.starts_with("  ") || line.starts_with("\t")) && !raw.is_empty() {
             b.lanes[i].cards[count - 1].b = next
