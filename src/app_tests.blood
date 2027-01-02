@@ -363,6 +363,89 @@ test "renaming moves the file and rewrites the links to it" {
     }
 }
 
+/// A board with one card that shows `file`.
+priv fn card(file: str) -> str {
+    "{\"nodes\":[{\"id\":\"a\",\"type\":\"file\",\"file\":\"$file\",\"x\":0,\"y\":0,\"width\":200,\"height\":100}],\"edges\":[]}"
+}
+
+test "renaming a note updates the cards of boards, open or not" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Board.canvas", card("work/Plan.md"))?
+        put(root, "Other.canvas", card("work/Plan.md"))?
+        put(root, "Far.canvas", card("Zeta.md"))?
+        put(root, "Empty.canvas", "")?
+        let s = start(root)?
+        send(mut s, .Open { path: "Board.canvas", fresh: true, line: .None })
+        let b = s.active
+        s.tabs[b].canvas_view.fit = false
+        s.tabs[b].canvas_view.cx = 84.0
+        send(mut s, .Open { path: "work/Plan.md", fresh: true, line: .None })
+        send(mut s, .Rename)
+        send(mut s, .Name("done/Old plan"))
+        send(mut s, .NameOk)
+        assert s.dialog is .None && on(s) == "done/Old plan.md"
+        assert s.note == "Moved, 5 links updated"
+        assert get(root, "Board.canvas")? == card("done/Old plan.md")
+        assert get(root, "Other.canvas")? == card("done/Old plan.md")
+        assert get(root, "Far.canvas")? == card("Zeta.md") && get(root, "Empty.canvas")? == ""
+        // The open board shows the new path, where it was, and is ready to be edited.
+        let board = s.tabs[b].canvas ?? vault.canvas.Board {}
+        assert board.nodes.len() == 1 && board.nodes[0].file == "done/Old plan.md"
+        assert s.tabs[b].canvas_view.cx == 84.0 && !s.tabs[b].dirty && s.tabs[b].saved == card("done/Old plan.md")
+        send(mut s, .Refresh)
+        assert s.tabs[b].canvas_view.cx == 84.0
+    }
+}
+
+test "renaming a folder updates cards, also of a board inside it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "work/plan.png", "not a real picture")?
+        put(root, "Board.canvas", card("work/plan.png"))?
+        put(root, "work/In.canvas", card("work/Plan.md"))?
+        let s = start(root)?
+        send(mut s, .Open { path: "work/In.canvas", fresh: true, line: .None })
+        send(mut s, .FolderEdit("work"))
+        send(mut s, .FolderName("poze"))
+        send(mut s, .FolderOk)
+        assert get(root, "Board.canvas")? == card("poze/plan.png")
+        assert get(root, "poze/In.canvas")? == card("poze/Plan.md")
+        assert on(s) == "poze/In.canvas"
+        let board = s.tabs[s.active].canvas ?? vault.canvas.Board {}
+        assert board.nodes[0].file == "poze/Plan.md"
+    }
+}
+
+test "a board with unsaved changes stops the move before anything changes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        let text = card("work/Plan.md")
+        put(root, "Board.canvas", text)?
+        let s = start(root)?
+        send(mut s, .Open { path: "Board.canvas", fresh: true, line: .None })
+        // Another program changes the board while a card has moved here, so it cannot be saved.
+        let board = vault.canvas.parse(text) ?? vault.canvas.Board {}
+        board.nodes[0].x = 50.0
+        s.tabs[s.active].canvas = .Some(move board)
+        s.tabs[s.active].dirty = true
+        text.push("\n")
+        put(root, "Board.canvas", text)?
+        send(mut s, .Open { path: "work/Plan.md", fresh: true, line: .None })
+        send(mut s, .Rename)
+        send(mut s, .Name("Moved"))
+        send(mut s, .NameOk)
+        assert std.sys.Fs.exists("$root/work/Plan.md")? && get(root, "Board.canvas")? == text
+        assert get(root, "Home.md")?.contains("[[") && !(s.dialog is .None)
+    }
+}
+
 test "the palette finds text, opens at the line and offers to create" {
     provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
         let tmp = std.r#test.TempDir.with_prefix("bloodvault")?

@@ -1338,20 +1338,53 @@ priv fn prepare(s: vault.app.State, from: str, to: str) -> std.Result<Vec<Pendin
             pending.push(Pending { path: e.path.clone(), doc: move d, count: e.count })
         }
     }
+    if got.canvases.is_empty() { return .Ok(move pending) }
+    let cards = vault.folders.Cards.new(got.index, got.pictures, got.canvases, from, to)
+    for board in got.canvases {
+        let path = vault.path.moved(board, from, to)
+        // One that cannot be read does not stop the move. Its save fails later and is reported.
+        let unread = vault.disk.Doc { text: "", read_only: true }
+        let d = vault.disk.open(s.root, board) catch { std.sys.IoError { .. } => { pending.push(Pending { path, doc: unread, count: 0 }); continue } }
+        let (text, count) = cards.rewrite(board, d.text) ?? {
+            if d.text.contains(vault.path.file_name(from)) { pending.push(Pending { path, doc: unread, count: 0 }) }
+            continue
+        }
+        if count == 0 { continue }
+        if s.tab_of(board) is .Some(i) && s.tabs[i].dirty { return .Err("Save $board first") }
+        d.text = move text
+        if vault.disk.too_large(d) { return .Err("Updated cards would make $board exceed 8 MiB") }
+        pending.push(Pending { path, doc: move d, count })
+    }
     .Ok(move pending)
 }
 
+/// Shows the new paths in an open board and keeps its camera. Undo would bring the old ones back.
+priv fn board_moved(mut s: vault.app.State, i: u64, text: str, stamp: u64) {
+    if s.tabs[i].canvas is .None { return }
+    s.tabs[i].canvas = .Some(vault.canvas.parse(text) ?? return)
+    s.tabs[i].saved = text.clone()
+    s.tabs[i].stamp = stamp
+    s.tabs[i].canvas_undo.clear()
+    s.tabs[i].canvas_redo.clear()
+    s.canvas_dirty = true
+}
+
 priv fn finish_move(mut s: vault.app.State, edits: Vec<Pending>) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth, std.tasks.Tasks } {
-    let failed: u64 = 0
+    let failed: Vec<str> = []
     let count: u64 = 0
     for e in edits {
-        if vault.disk.save(s.root, e.path, e.doc, false, true) is .Done(_) { count += e.count } else { failed += 1 }
+        if vault.disk.save(s.root, e.path, e.doc, false, true) is .Done(stamp) {
+            count += e.count
+            if s.tab_of(e.path) is .Some(i) && s.tabs[i].stamp == e.doc.stamp { board_moved(mut s, i, e.doc.text, stamp) }
+        } else { failed.push(e.path.clone()) }
     }
     let got = vault.disk.load(s.root) catch { std.sys.IoError { .. } => { s.say("Moved. Press F5 to reload", true); return } }
     s.loaded(s.root.clone(), got)
     follow_disk(mut s)
-    if s.skipped > 0 { failed += s.skipped }
-    if failed > 0 { s.say("Moved, but $failed notes could not be updated. Check their links", true) }
+    for i in 0..s.tabs.len() { if s.tabs[i].canvas is .Some(_) { s.want_canvas_pictures(i) } }
+    let missed = failed.len() + s.skipped
+    if missed == 1 && !failed.is_empty() { s.say("Moved, but ${failed[0]} could not be updated. Check its links", true) }
+    else if missed > 0 { s.say("Moved, but $missed files could not be updated. Check their links", true) }
     else { s.say("Moved, $count links updated") }
 }
 
