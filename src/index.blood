@@ -224,15 +224,16 @@ pub fn Index.find_path(ix: Index, path: str) -> Option<u32> {
 /// The base `name` means, as seen from `folder`: that path, then the one next to the note, then
 /// the one with the shortest path.
 pub fn Index.find_base(ix: Index, name: str, folder: str = "") -> Option<u64> {
-    let key = link_key(name)
+    let key = vault.scan.name_key(name)
+    let home = vault.scan.name_key(folder)
     let best: Option<u64> = .None
     for i in 0..ix.bases.len() {
-        let path = std.text.lower(ix.bases[i].path)
+        let path = vault.scan.name_key(ix.bases[i].path)
         if path == key { return .Some(i) }
         if !path.ends_with("/$key") { continue }
         if best is .Some(b) {
-            let near = vault.path.folder(ix.bases[i].path) == folder
-            if !near && (vault.path.folder(ix.bases[b].path) == folder || ix.bases[b].path.len() <= path.len()) { continue }
+            let near = vault.scan.name_key(vault.path.folder(ix.bases[i].path)) == home
+            if !near && (vault.scan.name_key(vault.path.folder(ix.bases[b].path)) == home || ix.bases[b].path.len() <= path.len()) { continue }
         }
         best = .Some(i)
     }

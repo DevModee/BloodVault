@@ -833,7 +833,7 @@ priv fn Program.method(p: Program, ix: vault.index.Index, w: World, mut r: Row, 
                 "inFolder" => {
                     let want: str = args[0].text.clone()
                     while want.ends_with("/") { want = want[0..want.len() - 1].clone() }
-                    flag(want.is_empty() || std.text.lower(note.path).starts_with("${std.text.lower(want)}/"))
+                    flag(want.is_empty() || vault.scan.name_key(note.path).starts_with("${vault.scan.name_key(want)}/"))
                 }
                 _ => Val {}
             }

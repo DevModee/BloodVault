@@ -36,7 +36,7 @@ pub fn plan(ix: vault.index.Index, files: Vec<str>, from: str, to: str) -> std.R
     let edits: Vec<Edit> = []
     for i in 0..ix.notes.len() {
         let n = ix.notes[i]
-        if n.links.is_empty() && !n.text.contains("![") { continue }
+        if n.links.is_empty() && !n.text.contains("![") && !n.text.contains(".base") { continue }
         let (text, count) = rewrite(ix, next, files, pictures, i, from, to) ?? return .Err("Cannot preserve link targets in ${n.path}")
         if count > 0 {
             edits.push(Edit { path: vault.path.moved(n.path, from, to), source: n.path.clone(), original: n.text.clone(), text, count })
@@ -123,6 +123,11 @@ pub fn rewrite(ix: vault.index.Index, next: vault.index.Index, files: Vec<str>, 
             if vault.path.find_picture(pictures, folder, dest) != .Some(dest.clone()) {
                 return .None
             }
+            target = if link.markdown { encoded(dest) } else { dest.clone() }
+        } else if vault.path.is_base(link.target) || ix.find_base(link.target, vault.path.folder(n.path)) is .Some(_) {
+            let at = ix.find_base(link.target, vault.path.folder(n.path)) ?? continue
+            let dest = vault.path.moved(ix.bases[at].path, from, to)
+            if dest == ix.bases[at].path { continue }
             target = if link.markdown { encoded(dest) } else { dest.clone() }
         } else {
             let id = ix.resolve(link.target, i.to_u32()) ?? continue

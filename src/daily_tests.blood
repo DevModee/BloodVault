@@ -65,6 +65,16 @@ test "templates are listed from their folder and Daily is the default one" {
     assert vault.daily.daily_template(chosen, ix) is .Some(i) && ix.notes[i].name == "Meeting"
 }
 
+test "templates keep accents and find names written in another Unicode form" {
+    let ix = vault.index.build([
+        vault.index.Note.new("S\u{0326}abloane/Zi.md", "t"),
+        vault.index.Note.new("Fata/A.md", "a"),
+        vault.index.Note.new("Față/B.md", "b"),
+    ], ["S\u{0326}abloane", "Fata", "Față"])
+    assert vault.daily.find(ix, "Șabloane/Zi.md") is .Some(_)
+    assert vault.daily.hits(ix, "Față", "").total == 1
+}
+
 test "calendar respects the first weekday, leap days and periodic overrides" {
     let set = vault.daily.Setup {}
     set.calendar("{\"weekStart\":\"sunday\"}", "{\"daily\":{\"enabled\":true,\"folder\":\"Log\",\"format\":\"YYYY/MM/DD\",\"template\":\"T\"},\"weekly\":{}}")

@@ -45,7 +45,7 @@ priv fn folder_of(raw: str, folders: Vec<str>) -> Option<str> {
     if t.is_empty() { return .Some("") }
     let rel = vault.path.clean(t)?
     for part in rel.split("/") { if vault.path.is_ignored_dir(part.clone()) { return .None } }
-    for f in folders { if std.text.eq_ignore_ascii_case(f, rel) { return .Some(f.clone()) } }
+    for f in folders { if vault.scan.name_key(f) == vault.scan.name_key(rel) { return .Some(f.clone()) } }
     .Some(rel)
 }
 
@@ -61,14 +61,14 @@ pub fn path(set: Setup, folders: Vec<str>, now: std.time.DateTime) -> Option<str
 
 /// The note stored at `rel`, however its name is capitalized.
 pub fn find(ix: vault.index.Index, rel: str) -> Option<u64> {
-    for i in 0..ix.notes.len() { if std.text.eq_ignore_ascii_case(ix.notes[i].path, rel) { return .Some(i) } }
+    if ix.find_path(rel) is .Some(id) { return .Some(id.to_u64()) }
     .None
 }
 
 /// The folder templates are taken from: the configured one, or a folder called Templates.
 pub fn templates_folder(set: Setup, folders: Vec<str>) -> str {
     if !set.templates.trim().is_empty() { return folder_of(set.templates, folders) ?? "" }
-    for f in folders { if std.text.eq_ignore_ascii_case(f, "templates") { return f.clone() } }
+    for f in folders { if vault.scan.name_key(f) == "templates" { return f.clone() } }
     ""
 }
 
@@ -85,9 +85,9 @@ pub fn hits(ix: vault.index.Index, folder: str, query: str) -> vault.search.Resu
     let out = vault.search.Results {}
     if folder.is_empty() { return out }
     let want = vault.scan.fold(query.trim())
-    let head = vault.scan.fold("$folder/")
+    let head = vault.scan.name_key("$folder/")
     for i in 0..ix.notes.len() {
-        if !vault.scan.fold(ix.notes[i].path).starts_with(head) { continue }
+        if !vault.scan.name_key(ix.notes[i].path).starts_with(head) { continue }
         if !want.is_empty() && !vault.scan.fold(ix.notes[i].name).contains(want) { continue }
         out.total += 1
         if out.hits.len() < vault.search.LIMIT {

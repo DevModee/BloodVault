@@ -131,4 +131,6 @@ test "a base is found by its path, next to the note, then by the shortest path" 
     assert found(ix, "ooks.base", "") == ""
     ix.put_base("Films.base", "b")
     assert ix.bases.len() == 3 && ix.bases[2].text == "b"
+    ix.put_base("S\u{0326}antier/Lista.base", "c")
+    assert found(ix, "Șantier/Lista.base", "") == "S\u{0326}antier/Lista.base"
 }
