@@ -40,14 +40,16 @@ pub fn of(text: str) -> Vec<Item> { scan(text, false) ?? [] }
 pub fn scan(text: str, strict: bool) -> Option<Vec<Item>> {
     let out: Vec<Item> = []
     if !text.contains("[") { return .Some(out) }
-    let fenced = vault.app.fences(text)
-    let indented = vault.scan.indented(text)
+    let head = vault.scan.body_start(text)
+    let fence = vault.scan.Fence {}
+    let ind = vault.scan.Indent {}
     let n = text.len()
     let at: u64 = 0
     let line: u32 = 0
     loop {
         let end = std.bytes.find_byte(text, at, n, '\n')
-        if !(line.to_u64() < fenced.len() && fenced[line.to_u64()]) && !(line.to_u64() < indented.len() && indented[line.to_u64()]) {
+        let fenced = at < head || fence.consume(text, at, end)
+        if !fenced && !ind.consume(text, at, end, fenced) {
             if item(text, at, end, line, strict) is .Some(it) {
                 let state = text.byte(it.at + 1)
                 if strict && (it.text.is_empty() || (state != ' ' && state != 'x' && state != 'X')) { return .None }

@@ -358,60 +358,46 @@ pub fn facts(text: str, positions: bool = false) -> Facts {
     if at > 0 { property_links(text, at, positions, mut out) }
     let line: u32 = std.bytes.count_byte(text[0..at], '\n').to_u32()
     let fence = Fence {}
-    let code = indented(text)
+    let ind = Indent {}
     while at < n {
         let end = std.bytes.find_byte(text, at, n, '\n')
-        let hide = fence.consume(text, at, end) || (line.to_u64() < code.len() && code[line.to_u64()])
-        if !hide { scan_line(text, at, end, line, positions, mut out) }
+        let fenced = fence.consume(text, at, end)
+        if !fenced && !ind.consume(text, at, end, fenced) { scan_line(text, at, end, line, positions, mut out) }
         at = end + 1
         line += 1
     }
     out
 }
 
-/// Lines that CommonMark reads as indented code. A nested list item can start with four spaces,
-/// so indent alone is not enough: the line has to sit outside a list, after a blank line or at
-/// the start, and not interrupt a paragraph.
-pub fn indented(text: str) -> Vec<bool> {
-    let out: Vec<bool> = []
-    let n = text.len()
-    let at: u64 = 0
-    let fence = Fence {}
-    let list: u64 = 0
-    let code = false
-    let blank = true
-    loop {
-        let end = std.bytes.find_byte(text, at, n, '\n')
-        if fence.consume(text, at, end) {
-            out.push(false)
-            code = false
-        } else {
-            let (spaces, mark) = indent_of(text, at, end)
-            let empty = mark >= end || text[mark..end].trim().is_empty()
-            if empty {
-                out.push(code)
-            } else if list_mark(text, mark, end) && (spaces < 4 || list > 0) {
-                list = spaces + 1
-                code = false
-                out.push(false)
-            } else if list > 0 && spaces >= list {
-                code = false
-                out.push(false)
-            } else if spaces >= 4 && (code || blank) {
-                code = true
-                list = 0
-                out.push(true)
-            } else {
-                code = false
-                if spaces < 4 { list = 0 }
-                out.push(false)
-            }
-            blank = empty
-        }
-        if end >= n { break }
-        at = end + 1
+/// The CommonMark indented-code state. A nested list item can start with four spaces, so indent
+/// alone is not enough: the line has to sit outside a list, after a blank line or at the start,
+/// and not interrupt a paragraph.
+pub struct Indent { list: u64 = 0, code: bool = false, blank: bool = true }
+
+/// Whether the line `start..end` is indented code. `fenced` is true when the line sits inside a
+/// fenced block, which is never indented code.
+pub fn Indent.consume(mut i: Indent, text: str, start: u64, end: u64, fenced: bool) -> bool {
+    if fenced { i.code = false; return false }
+    let (spaces, mark) = indent_of(text, start, end)
+    let empty = mark >= end || text[mark..end].trim().is_empty()
+    let hide = false
+    if empty {
+        hide = i.code
+    } else if list_mark(text, mark, end) && (spaces < 4 || i.list > 0) {
+        i.list = spaces + 1
+        i.code = false
+    } else if i.list > 0 && spaces >= i.list {
+        i.code = false
+    } else if spaces >= 4 && (i.code || i.blank) {
+        i.code = true
+        i.list = 0
+        hide = true
+    } else {
+        i.code = false
+        if spaces < 4 { i.list = 0 }
     }
-    out
+    i.blank = empty
+    hide
 }
 
 priv fn indent_of(text: str, start: u64, end: u64) -> (u64, u64) {
