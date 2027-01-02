@@ -60,6 +60,13 @@ test "filters read tags, folders, links, dates and truth values" {
     assert kept("!price && file.folder == \"\"") == ["Textbook"]
 }
 
+test "a folder filter finds notes whose names are decomposed" {
+    let ix = vault.index.build([vault.index.Note.new("S\u{0326}antier/Nota.md", "x")], [])
+    let s = vault.bases.run(ix, "views:\n  - type: table\n    filters: file.inFolder(\"Șantier\")\n", NOW)
+    assert s.error == ""
+    assert names(s) == ["Nota"]
+}
+
 test "formulas keep the types of their values" {
     assert worth("1 + 2 * 3 - 4 / 2") == "5"
     assert worth("-(2 + 3) % 3") == "-2"

@@ -29,6 +29,10 @@ pub fn Node.word(n: Node, key: str) -> str {
     ""
 }
 
+/// A quote starts a string after a space or one of `[`, `,`, `:` or `-`. Compared as a byte, so a
+/// letter such as `ă` just before it is never cut in half.
+priv fn quote_opens(b: u8) -> bool { b == ' ' || b == '[' || b == ',' || b == ':' || b == '-' }
+
 /// Where the text that starts at `from` ends once a trailing comment is left out.
 priv fn uncommented(s: str) -> str {
     let quote: u8 = 0
@@ -36,7 +40,7 @@ priv fn uncommented(s: str) -> str {
         let c = s.byte(i)
         if quote != 0 {
             if c == quote && !(quote == '"' && i > 0 && s.byte(i - 1) == '\\') { quote = 0 }
-        } else if (c == '"' || c == '\'') && (i == 0 || " [,:-".contains(s[i - 1..i])) { quote = c }
+        } else if (c == '"' || c == '\'') && (i == 0 || quote_opens(s.byte(i - 1))) { quote = c }
         else if c == '#' && (i == 0 || s.byte(i - 1) == ' ') { return s[0..i].trim() }
     }
     s.trim()

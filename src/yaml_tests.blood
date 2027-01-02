@@ -42,3 +42,9 @@ test "frontmatter is read as a map" {
     assert vault.yaml.front("Body: no\n").keys.is_empty()
     assert vault.yaml.front("---\n---\nBody").keys.is_empty()
 }
+
+test "a quote after a non-ASCII letter stays in the value" {
+    let n = vault.yaml.front("---\ntitlu: Mă'ntorc\ncafe: Café's\n---\n")
+    assert n.word("titlu") == "Mă'ntorc"
+    assert n.word("cafe") == "Café's"
+}
