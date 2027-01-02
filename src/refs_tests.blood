@@ -20,4 +20,7 @@ test "a block id addresses a paragraph or a preceding block" {
     assert excerpt(text, "^abc-1") == "first line\nsecond line"
     assert excerpt(text, "^q") == "> quote\n> more"
     assert locate(text, "^abc").is_none()
+    let task = "- [ ] buy milk ^t1\n"
+    let span = locate(task, "^t1") ?? md.Span { start: 0, end: 0 }
+    assert task[span.start..span.end] == "- [ ] buy milk"
 }

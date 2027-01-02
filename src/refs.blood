@@ -56,6 +56,17 @@ priv fn single(text: str, part: str) -> Option<md.Span> {
     section(text, part, false, true)
 }
 
+priv fn list_item(text: str, line: u64, para: u64) -> bool {
+    let i = line
+    while i < para && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    if i >= para { return false }
+    let b = text.byte(i)
+    if b == '-' || b == '*' || b == '+' { return i + 1 < para && text.byte(i + 1) == ' ' }
+    let digits = i
+    while i < para && std.text.is_ascii_digit(text.byte(i)) { i += 1 }
+    i > digits && i < para && (text.byte(i) == '.' || text.byte(i) == ')') && i + 1 < para && text.byte(i + 1) == ' '
+}
+
 priv fn heading_key(text: str, loose: bool) -> str {
     if loose { vault.scan.fold(text) } else { vault.scan.name_key(text) }
 }
@@ -90,7 +101,13 @@ priv fn section(text: str, part: str, block: bool, loose: bool) -> Option<md.Spa
                     else if text.byte(marker - 1) <= 32 {
                         let stop = marker
                         while stop > start && text.byte(stop - 1) <= 32 { stop -= 1 }
-                        found = .Some(md.Span { start, end: stop })
+                        // A list item's paragraph starts after `- [ ] `, so the span has to
+                        // begin at the marker or an embedded task loses its box.
+                        let from = start
+                        let line = start
+                        while line > base && text.byte(line - 1) != '\n' { line -= 1 }
+                        if list_item(text, line, start) { from = line }
+                        found = .Some(md.Span { start: from, end: stop })
                     }
                 }
                 _ => {}
