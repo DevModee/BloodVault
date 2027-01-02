@@ -74,6 +74,8 @@ def main():
     with tempfile.TemporaryDirectory() as shim:
         shutil.copy(static, pathlib.Path(shim) / "vcruntime.lib")
         env = dict(os.environ, LIB=os.pathsep.join([shim, os.environ["LIB"]]))
+        # Blood asks for AVX2 by default, and processors without it stop at the first such instruction.
+        env.setdefault("BLOOD_CPU", "x86-64-v2")
         source = pathlib.Path(shim) / "bloodvault"
         release_tree(source)
         OUT.parent.mkdir(exist_ok=True)
