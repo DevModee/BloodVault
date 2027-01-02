@@ -173,7 +173,7 @@ Put `![[Note]]` or `![[Note#Heading]]` on its own line to show a saved note or s
 
 ## JSON Canvas
 
-BloodVault includes JSON Canvas support from [mikesmullin](https://github.com/DevModee/BloodVault/pull/2). Open a `.canvas` file in the sidebar to zoom, pan, move or resize nodes, delete a selection or paste a picture. Board edits are saved to the original file. After an external edit, refresh with `F5`. Reloading the external version clears that board's undo and redo history. If saving conflicts, use `Ctrl+S` to choose a version before closing.
+BloodVault includes JSON Canvas support from [mikesmullin](https://github.com/DevModee/BloodVault/pull/2). Open a `.canvas` file in the sidebar to zoom, pan, move or resize nodes, delete a selection or paste a picture. Board edits are saved to the original file. When you rename or move a note or a folder, the cards that show its files follow it. Links written inside a text card are not updated. After an external edit, refresh with `F5`. Reloading the external version clears that board's undo and redo history. If saving conflicts, use `Ctrl+S` to choose a version before closing.
 
 ## Graph and pictures
 
@@ -297,7 +297,7 @@ On 64-bit Windows, download `bloodvault.exe` from the [latest release](https://g
 
 Windows and Linux builds need a 64-bit processor with SSE4.2, which is most of them since 2009.
 
-The same release has builds for Linux (x86_64, glibc 2.38 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. Linux also has an AppImage: make it executable and run it. It uses the graphics, font and network libraries of your system. On Linux the folder picker needs `xdg-desktop-portal` with a file chooser backend, and web links need `xdg-open`. Without a portal, give the folder on the command line.
+The same release has builds for Linux (x86_64, glibc 2.35 or newer, Vulkan) and macOS (Apple Silicon, 15 or newer, not signed). They are experimental: CI builds them and they pass the tests, but nobody has used them by hand yet. Each one has a `README.txt` with how to run it. Linux also has an AppImage: make it executable and run it. It uses the graphics, font and network libraries of your system. On Linux the folder picker needs `xdg-desktop-portal` with a file chooser backend, and web links need `xdg-open`. Without a portal, give the folder on the command line.
 
 ### Portable Windows updates
 
