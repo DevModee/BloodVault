@@ -239,7 +239,7 @@ test "the selection moves to a note of its own and leaves a link" {
         s.tabs[i].buf.place(4, false)
         s.tabs[i].buf.place(s.tabs[i].buf.text.find("End") ?? 0, true)
         send(mut s, .Lift)
-        if s.dialog is .Lift { name, error: _, source: _, from: _, to: _ } { assert name == "work/Big idea" } else { assert false }
+        if s.dialog is .Lift { name, error: _, source: _, from: _, to: _, kept: _ } { assert name == "work/Big idea" } else { assert false }
         // A name that is taken changes neither note.
         send(mut s, .Name("work/Taken"))
         send(mut s, .NameOk)
@@ -327,5 +327,84 @@ test "the AI cards stay out of bases and Escape closes them before the AI settin
         assert s.assist.card is .None && s.chat.settings
         send(mut s, .Escape)
         assert !s.chat.settings
+    }
+}
+
+test "moving a selection refuses text that changed, and the leftover link still opens the new note" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "old")?
+        let s = start(root)?
+        send(mut s, .Open { path: "A.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        send(mut s, .Edit(.All))
+        send(mut s, .Lift)
+        put(root, "A.md", "NEW tail")?
+        send(mut s, .Refresh)
+        send(mut s, .Name("Part"))
+        send(mut s, .NameOk)
+        assert get(root, "A.md")? == "NEW tail"
+        assert !std.sys.Fs.exists("$root/Part.md")?
+        send(mut s, .Escape)
+
+        put(root, "Folder/A.md", "sample")?
+        put(root, "Folder/Part.md", "other")?
+        send(mut s, .Refresh)
+        send(mut s, .Open { path: "Folder/A.md", fresh: false, line: .None })
+        send(mut s, .SetMode(.Write))
+        send(mut s, .Edit(.All))
+        send(mut s, .Lift)
+        send(mut s, .Name("Part"))
+        send(mut s, .NameOk)
+        assert get(root, "Part.md")? == "sample\n"
+        let left = get(root, "Folder/A.md")?
+        assert left.contains("Part") && left != "[[Part]]"
+    }
+}
+
+test "delete leaves a note that changed while the question was open" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "old")?
+        let s = start(root)?
+        send(mut s, .Open { path: "A.md", fresh: false, line: .None })
+        send(mut s, .Delete)
+        put(root, "A.md", "replacement")?
+        send(mut s, .Answer(.Delete))
+        assert get(root, "A.md")? == "replacement"
+        assert !std.sys.Fs.exists("$root/.trash/A.md")?
+    }
+}
+
+test "renaming a folder rewrites an embedded base" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "A.md", "![[Old/List.base#All]]\n")?
+        put(root, "Old/List.base", "views:\n  - type: table\n    name: All\n")?
+        let s = start(root)?
+        send(mut s, .FolderEdit("Old"))
+        send(mut s, .FolderName("New"))
+        send(mut s, .FolderOk)
+        assert get(root, "A.md")? == "![[New/List.base#All]]\n"
+        assert std.sys.Fs.exists("$root/New/List.base")?
+    }
+}
+
+test "a base still opens when a property has a quote after a non-ASCII letter" {
+    provide { std.sys.Host, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        let tmp = std.r#test.TempDir.with_prefix("bloodvault")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path().clone()
+        put(root, "Nota.md", "---\ntitlu: Mă'ntorc\n---\n")?
+        put(root, "Lista.base", "views:\n  - type: table\n    name: All\n")?
+        let s = start(root)?
+        send(mut s, .Open { path: "Lista.base", fresh: false, line: .None })
+        assert s.active_path() == "Lista.base"
     }
 }

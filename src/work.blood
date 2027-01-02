@@ -697,7 +697,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
             .Failed(why) => s.name_error(why)
             .Conflict => {}
         }
-        .Lift { path, source, from, to } => lift(mut s, path, source, from, to)
+        .Lift { path, source, from, to, kept } => lift(mut s, path, source, from, to, kept)
         .TagChange { old, name } => rename_tag(mut s, old, name)
         .LinkMention { path, line, text, to } => link_mention(mut s, path, line, text, to)
         .FolderChange { old, name, remove } => folder_change(mut s, old, name, remove)
@@ -721,11 +721,19 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .Tick { path, line, text, done } => tick(mut s, path, line, text, done)
         .Today => if clock(mut s) is .Some(now) { s.today(now) }
         .Insert(path) => if clock(mut s) is .Some(now) { s.insert_template(path, now) }
-        .Trash(path) => {
+        .Trash { path, stamp } => {
             if s.tab_of(path) is .Some(i) && (s.tabs[i].dirty || s.tabs[i].held) {
                 s.dialog = .None
                 s.say("Resolve unsaved changes before deleting this note", true)
                 return
+            }
+            if stamp != 0 {
+                let now = vault.disk.open(s.root, path) catch { std.sys.IoError { .. } => { s.say("Not deleted: the note could not be read", true); return } }
+                if now.stamp != stamp {
+                    s.dialog = .None
+                    s.say("${vault.path.stem(path)} changed on disk. Try again", true)
+                    return
+                }
             }
             if vault.disk.trash(s.root, path) is .Some(why) { s.say("Not deleted: $why", true); return }
             s.forget(path)
@@ -1213,9 +1221,11 @@ priv fn tick(mut s: vault.app.State, path: str, line: u32, expect: str, done: bo
 }
 
 /// The new note is on disk before the text leaves the old one, so it is never in neither.
-priv fn lift(mut s: vault.app.State, path: str, source: str, from: u64, to: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth } {
+priv fn lift(mut s: vault.app.State, path: str, source: str, from: u64, to: u64, kept: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, vault.disk.Birth } {
     let i = s.tab_of(source) ?? { s.name_error("The note is no longer open"); return }
-    if to > s.tabs[i].buf.text.len() { s.name_error("The note has changed. Select the text again"); return }
+    if to > s.tabs[i].buf.text.len() || s.tabs[i].buf.text[from..to] != kept { s.name_error("The note has changed. Select the text again"); return }
+    let disk = vault.disk.open(s.root, source) catch { std.sys.IoError { .. } => { s.name_error("The note could not be read"); return } }
+    if to > disk.text.len() || disk.text[from..to] != kept { s.name_error("The note has changed. Select the text again"); return }
     let text = "${std.text.trim_end(s.tabs[i].buf.text[from..to])}\n"
     match vault.disk.create(s.root, path, text) {
         .Done(_) => {}

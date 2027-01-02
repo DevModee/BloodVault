@@ -110,10 +110,32 @@ pub fn names_of(note: vault.index.Note) -> Vec<str> {
     out
 }
 
+/// A path that still opens `id` from `from` when the short name leads somewhere else.
+/// A note at the vault root has the same path as its name, so that case walks up with `../`.
+priv fn reach(ix: vault.index.Index, id: u32, from: u32) -> str {
+    let note = ix.notes[id.to_u64()]
+    let full = vault.path.without_extension(note.path)
+    if ix.resolve(full, from) is .Some(got) && got == id { return full }
+    let home = if from == vault.index.NONE { "" } else { vault.path.folder(ix.notes[from.to_u64()].path) }
+    let dest = full.clone()
+    let up = ""
+    let here = home.clone()
+    loop {
+        let candidate = "$up$dest"
+        if ix.resolve(candidate, from) is .Some(got) && got == id { return candidate }
+        if here.is_empty() { break }
+        up.push("../")
+        here = vault.path.folder(here)
+        dest = vault.path.file_name(note.path)
+        dest = vault.path.without_extension(dest)
+    }
+    full
+}
+
 /// The link to put in place of `words`, which name the note `id` inside the note `from`.
 pub fn link(ix: vault.index.Index, id: u32, from: u32, words: str, in_table: bool) -> str {
     let note = ix.notes[id.to_u64()]
     let short = ix.resolve(note.name, from) is .Some(got) && got == id
-    let target = if short { note.name.clone() } else { vault.path.without_extension(note.path) }
+    let target = if short { note.name.clone() } else { reach(ix, id, from) }
     if target == words { "[[$target]]" } else { "[[$target${if in_table { "\\|" } else { "|" }}$words]]" }
 }

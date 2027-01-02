@@ -2657,7 +2657,7 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     v.text("text", "$path and everything inside it will move to .trash.", text)
                     buttons(th, mut v, "Move to trash", .Answer(.Delete), .None)
                 }
-                .Lift { name, error, source, from: _, to: _ } => {
+                .Lift { name, error, source, from: _, to: _, kept: _ } => {
                     v.text("head", "Move the selection to a new note", head)
                     let field = v.style(ui.Style { overlay: true, ..field_style(th) })
                     v.field("name", "Name, with folders if you like", name, ui.FieldSpec { w: .Fill, h: fixed(36.0), style: field }, { move t => .Name(t) })
@@ -2688,7 +2688,7 @@ priv fn dialog(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
                     v.text("text", "Another program wrote ${vault.path.stem(path)} after you opened it. Nothing was saved yet.", text)
                     buttons(th, mut v, "Use the version on disk", .Answer(.Reload), .Some("Overwrite it"), .Answer(.Overwrite))
                 }
-                .Delete(path) => {
+                .Delete { path, stamp: _ } => {
                     v.text("head", "Delete this note?", head)
                     v.text("text", "${vault.path.stem(path)} moves to the .trash folder of your vault.", text)
                     buttons(th, mut v, "Delete", .Answer(.Delete), .None)

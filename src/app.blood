@@ -267,11 +267,11 @@ pub enum Job {
     Picture { path: str }
     /// Read the folder again and only change what is on screen if something changed there.
     Refresh
-    Trash { path: str }
+    Trash { path: str, stamp: u64 }
     FolderChange { old: str, name: str, remove: bool }
     TagChange { old: str, name: str }
     /// Create `path` with the bytes `from..to` of the open note `source`, and link it there.
-    Lift { path: str, source: str, from: u64, to: u64 }
+    Lift { path: str, source: str, from: u64, to: u64, kept: str }
     /// Link the words `text` on `line` of `path` to the note `to`, if they are still there.
     LinkMention { path: str, line: u32, text: str, to: str }
     /// Flip the box on `line` of `path`, if it still says `text`.
@@ -320,11 +320,11 @@ pub enum Dialog {
     /// `path` changed on disk since it was opened.
     Conflict { path: str }
     /// Asking before `path` goes to the trash.
-    Delete { path: str }
+    Delete { path: str, stamp: u64 }
     Folder { old: str, name: str, error: str }
     RemoveFolder { path: str }
     Tag { old: str, name: str, error: str }
-    Lift { name: str, error: str, source: str, from: u64, to: u64 }
+    Lift { name: str, error: str, source: str, from: u64, to: u64, kept: str }
     Name { from: Option<str>, text: str, error: str }
 }
 
@@ -2324,11 +2324,12 @@ pub fn update(mut s: State, move m: Msg, mut cmds: ui.Cmds<Msg>) {
             // The trash gets the text as it is on screen.
             s.autosave()
             s.palette = .None
-            s.dialog = .Delete(path)
+            let stamp = if s.tab_of(path) is .Some(i) { s.tabs[i].stamp } else { 0 }
+            s.dialog = .Delete { path, stamp }
         }
         .Lift => s.lift(mut cmds)
         .Name(text) => {
-            if s.dialog is .Lift { name: _, error: _, source, from, to } { s.dialog = .Lift { name: text, error: "", source: source.clone(), from, to }; return }
+            if s.dialog is .Lift { name: _, error: _, source, from, to, kept } { s.dialog = .Lift { name: text, error: "", source: source.clone(), from, to, kept: kept.clone() }; return }
             let from: Option<str> = match s.dialog { .Name { from, text: _, error: _ } => from.clone(), _ => return }
             s.dialog = .Name { from: move from, text, error: "" }
         }
@@ -2843,13 +2844,13 @@ priv fn State.lift(mut s: State, mut cmds: ui.Cmds<Msg>) {
     let dir = vault.path.folder(path)
     let name = title_of(s.tabs[i].buf.text[a..z].clone())
     s.palette = .None
-    s.dialog = .Lift { name: if dir.is_empty() { name } else { "$dir/$name" }, error: "", source: path, from: a, to: z }
+    s.dialog = .Lift { name: if dir.is_empty() { name } else { "$dir/$name" }, error: "", source: path, from: a, to: z, kept: s.tabs[i].buf.text[a..z].clone() }
     cmds.focus(name_id())
 }
 
 priv fn State.name_ok(mut s: State) {
-    if s.dialog is .Lift { name, error: _, source, from, to } {
-        if vault.path.clean_note(name) is .Some(rel) { s.jobs.push(.Lift { path: rel, source: source.clone(), from, to }) }
+    if s.dialog is .Lift { name, error: _, source, from, to, kept } {
+        if vault.path.clean_note(name) is .Some(rel) { s.jobs.push(.Lift { path: rel, source: source.clone(), from, to, kept: kept.clone() }) }
         else { s.name_error("Use a name inside the vault, without < > : \" | ? *") }
         return
     }
@@ -2868,7 +2869,7 @@ priv fn State.name_ok(mut s: State) {
 
 /// Shows `why` in the open name dialog, or in the status bar when there is none.
 pub fn State.name_error(mut s: State, why: str) {
-    if s.dialog is .Lift { name, error: _, source, from, to } { s.dialog = .Lift { name: name.clone(), error: why.clone(), source: source.clone(), from, to }; return }
+    if s.dialog is .Lift { name, error: _, source, from, to, kept } { s.dialog = .Lift { name: name.clone(), error: why.clone(), source: source.clone(), from, to, kept: kept.clone() }; return }
     let (from, text): (Option<str>, str) = match s.dialog {
         .Name { from, text, error: _ } => (from.clone(), text.clone())
         _ => { s.say(why.clone(), true); return }
@@ -2897,7 +2898,7 @@ priv fn State.answer(mut s: State, choice: Choice) {
             else if choice == .Reload { s.jobs.push(.Reload(path.clone())) }
         }
         .RemoveFolder(path) => if choice == .Delete { s.jobs.push(.FolderChange { old: path.clone(), name: "", remove: true }) }
-        .Delete(path) => if choice == .Delete { s.jobs.push(.Trash(path.clone())) }
+        .Delete { path, stamp } => if choice == .Delete { s.jobs.push(.Trash { path: path.clone(), stamp }) }
         _ => {}
     }
 }

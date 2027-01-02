@@ -233,7 +233,7 @@ test "every button in the window does its job" {
         assert d.s.tabs[0].mode == .Read
         // Delete asks first, and Escape leaves the note alone.
         click(mut d, 714.0, 60.0)
-        assert d.s.dialog is .Delete(_)
+        assert d.s.dialog is .Delete { path: _, stamp: _ }
         press(mut d, .Escape)
         assert d.s.dialog is .None && d.s.ix.len() == 3
         // The graph opens from its button and Escape closes it.
