@@ -217,6 +217,45 @@ pub fn parse(src: str) -> Option<Board> {
     .Some(b)
 }
 
+/// Where a board names a file of the vault: the quoted text in the JSON, and what it says.
+pub struct Place { pub start: u64, pub end: u64, pub path: str }
+
+/// The places of the files in `src`, in order. `.None` when `src` is not a board.
+pub fn places(src: str) -> Option<Vec<Place>> {
+    let out: Vec<Place> = []
+    let all: [u8] = src
+    let board: [u8] = "nodes"
+    try {
+        let root = std.json.Cursor.new(src)
+        if root.kind()? != .Object { return .None }
+        while root.next_field()? is .Some(part) {
+            if part.key_raw != board || part.value.kind()? != .Array { continue }
+            // A cursor stops right after the value it gave, so its start is one length back.
+            let nodes_at = root.offset() - part.value.raw()?.len
+            let nodes = part.value
+            while nodes.next_elem()? is .Some(node) {
+                if node.kind()? != .Object { continue }
+                let node_at = nodes_at + nodes.offset() - node.raw()?.len
+                let key: [u8] = match kind_of(text_field(node, "type", "")) {
+                    .Some(.File) => "file"
+                    .Some(.Group) => "background"
+                    _ => continue
+                }
+                let fields = node
+                while fields.next_field()? is .Some(field) {
+                    if field.key_raw != key || field.value.kind()? != .Str { continue }
+                    let raw = field.value.raw()?
+                    let end = node_at + fields.offset()
+                    let start = end - raw.len
+                    if all[start..end] != raw { return .None }
+                    out.push(Place { start, end, path: field.value.as_str()? })
+                }
+            }
+        }
+    } catch { std.json.Bad { .. } => return .None }
+    .Some(move out)
+}
+
 /// The node with `id`, if the board has one.
 pub fn Board.find(b: Board, id: str) -> Option<u64> {
     for i in 0..b.nodes.len() { if b.nodes[i].id == id { return .Some(i) } }

@@ -45,6 +45,65 @@ pub fn plan(ix: vault.index.Index, files: Vec<str>, from: str, to: str) -> std.R
     .Ok(move edits)
 }
 
+/// What a move does to the files that boards name. A card holds the path from the vault, and
+/// the reader also finds a picture next to the board.
+pub struct Cards {
+    priv from: str
+    priv to: str
+    priv files: std.Set<str>
+    priv pictures: Vec<str>
+    priv next: Vec<str>
+}
+
+pub fn Cards.new(ix: vault.index.Index, pictures: Vec<str>, canvases: Vec<str>, from: str, to: str) -> Cards {
+    let files: std.Set<str> = std.Set.new()
+    let next: Vec<str> = []
+    for n in ix.notes { files.insert(n.path.clone()) }
+    for b in ix.bases { files.insert(b.path.clone()) }
+    for c in canvases { files.insert(c.clone()) }
+    for p in pictures { files.insert(p.clone()); next.push(vault.path.moved(p, from, to)) }
+    next.sort_by { a, b => a.cmp(b) }
+    Cards { from: from.clone(), to: to.clone(), files, pictures: pictures.clone(), next }
+}
+
+/// Where the file a card of `board` names is after the move, when the card has to change.
+pub fn Cards.target(c: Cards, board: str, name: str) -> Option<str> {
+    let dest = vault.path.moved(name, c.from, c.to)
+    if dest != name { return .Some(dest) }
+    if c.files.contains(name) { return .None }
+    // Another program may have written the same name with other letters for its accents.
+    let parts: Vec<str> = []
+    for p in name.split("/") { parts.push(p.clone()) }
+    let depth = std.bytes.count_byte(c.from, '/') + 1
+    if parts.len() >= depth {
+        let head = std.text.join(parts[0..depth].to_vec(), "/")
+        if vault.scan.name_key(head) == vault.scan.name_key(c.from) { return .Some("${c.to}${name[head.len()..name.len()]}") }
+    }
+    let old = vault.path.find_picture(c.pictures, vault.path.folder(board), name)?
+    let now = vault.path.moved(old, c.from, c.to)
+    let folder = vault.path.folder(vault.path.moved(board, c.from, c.to))
+    if vault.path.find_picture(c.next, folder, name) == .Some(now.clone()) { return .None }
+    .Some(now)
+}
+
+/// The text of `board` after the move and how many cards changed. Everything else in the file
+/// stays as it was. `.None` when it cannot be read as a board.
+pub fn Cards.rewrite(c: Cards, board: str, text: str) -> Option<(str, u64)> {
+    let found = vault.canvas.places(text)?
+    let out = ""
+    let kept: u64 = 0
+    let count: u64 = 0
+    for place in found {
+        let dest = c.target(board, place.path) ?? continue
+        out.push(text[kept..place.start])
+        out.push(std.json.encode(dest))
+        kept = place.end
+        count += 1
+    }
+    out.push(text[kept..text.len()])
+    .Some((move out, count))
+}
+
 pub fn rewrite(ix: vault.index.Index, next: vault.index.Index, files: Vec<str>, pictures: Vec<str>, i: u64, from: str, to: str) -> Option<(str, u64)> {
     let n = ix.notes[i]
 

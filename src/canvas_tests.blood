@@ -176,3 +176,39 @@ test "deletion keeps unrelated edges and their exact extension data" {
         assert got == "{\"edges\":[$keep],\"nodes\":[{\"id\":\"b\"},{\"id\":\"c\"}]}"
     }
 }
+
+test "the places of files in a board point at the quoted text" {
+    let src = "  {\"edges\" : [], \"nodes\":[ {\"id\":\"a\" , \"file\" :\"Ni\\u00f1o/a \\\"b\\\".md\",\"type\":\"file\"},\n{\"id\":\"t\",\"type\":\"text\",\"file\":\"Home.md\",\"text\":\"Home.md\"},{\"id\":\"g\",\"type\":\"group\",\"background\":\"foto/plan.png\"} ]}\n"
+    let found = vault.canvas.places(src) ?? []
+    assert found.len() == 2
+    assert found[0].path == "Ni\u{f1}o/a \"b\".md" && src[found[0].start..found[0].end] == "\"Ni\\u00f1o/a \\\"b\\\".md\""
+    assert found[1].path == "foto/plan.png" && src[found[1].start..found[1].end] == "\"foto/plan.png\""
+    assert (vault.canvas.places("{}") ?? []).is_empty() && vault.canvas.places("{}") is .Some(_)
+    assert vault.canvas.places("") is .None && vault.canvas.places("[]") is .None && vault.canvas.places("{\"nodes\":[{\"id\"") is .None
+}
+
+priv fn card(file: str) -> str {
+    "{\"nodes\":[{\"x\":1.50,\"big\":12345678901234567890,\"type\":\"file\",\"file\":${std.json.encode(file)},\"id\":\"a\"}],\"extra\": null}"
+}
+
+test "cards follow a file that moves and nothing else in the board changes" {
+    let notes: Vec<vault.index.Note> = [vault.index.Note.new("foto/N.md", ""), vault.index.Note.new("fotos.md", "")]
+    let ix = vault.index.build(move notes, [])
+    let cards = vault.folders.Cards.new(ix, ["foto/plan.png"], ["foto/Board.canvas"], "foto", "poze/new \"x\"")
+    assert cards.rewrite("B.canvas", card("foto/plan.png")) == .Some((card("poze/new \"x\"/plan.png"), 1))
+    assert cards.rewrite("B.canvas", card("foto/N.md")) == .Some((card("poze/new \"x\"/N.md"), 1))
+    // A file the app does not list, such as a PDF, moves with its folder too.
+    assert cards.rewrite("B.canvas", card("foto/deep/doc.pdf")) == .Some((card("poze/new \"x\"/deep/doc.pdf"), 1))
+    assert cards.rewrite("B.canvas", card("fotos.md")) == .Some((card("fotos.md"), 0))
+    assert cards.rewrite("B.canvas", card("gone.md")) == .Some((card("gone.md"), 0))
+    // A picture next to the board is still found after both move.
+    assert cards.rewrite("foto/Board.canvas", card("plan.png")) == .Some((card("plan.png"), 0))
+    assert cards.rewrite("B.canvas", "not a board") is .None
+}
+
+test "a card finds its folder when the accents are written in another form" {
+    let ix = vault.index.build([vault.index.Note.new("nin\u{303}o/A.md", "")], [])
+    let cards = vault.folders.Cards.new(ix, [], [], "nin\u{303}o", "kid")
+    assert cards.target("B.canvas", "ni\u{f1}o/A.md") == .Some("kid/A.md")
+    assert cards.target("B.canvas", "ni\u{f1}os/A.md") is .None
+}
