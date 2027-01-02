@@ -281,6 +281,41 @@ pub fn star_wanted() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     false
 }
 
+priv fn news_file() -> str needs { std.sys.Env } {
+    let dir = std.sys.config_dir() ?? ""
+    if dir.is_empty() { return "" }
+    std.path.join(std.path.join(dir, "BloodVault"), "version.txt")
+}
+
+priv fn keep_news(text: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let file = news_file()
+    if file.is_empty() { return false }
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "")?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Opens the screen of what is new the first time a version runs, unless the app was opened to
+/// show one note. Ask before [[star_wanted]], which leaves the file that tells an update from a
+/// first installation.
+pub fn load_news(mut s: vault.app.State, root: str) needs { std.sys.Fs, std.sys.Env } {
+    let file = news_file()
+    if file.is_empty() { return }
+    let text = ""
+    if std.sys.Fs.exists(file) catch { std.sys.IoError { .. } => return } {
+        let data = std.sys.Fs.read_regular_bounded(file, 64) catch { std.sys.IoError { .. } => return }
+        text = std.text.from_utf8_lossy(data.view_of())
+    }
+    let (last, quiet) = vault.news.kept(text)
+    s.news.quiet = quiet
+    if vault.path.is_markdown(root) || last == s.version || vault.news.newer(last, s.version) { return }
+    let before = std.sys.Fs.exists(star_file()) catch { std.sys.IoError { .. } => false }
+    // If it cannot be written down it would open every time, so then it never does.
+    if keep_news(vault.news.keep(s.version, quiet)) && vault.news.due(text, s.version, before) { s.news.show() }
+}
+
 /// What `xdg-open` was given, to tell which one failed.
 const LINK: i32 = 1
 const STAR: i32 = 2
@@ -589,6 +624,7 @@ priv fn one(mut s: vault.app.State, move job: vault.app.Job, host: u64) needs { 
         .AiPasteKey { provider } => paste_key(mut s, provider, host)
         .AiRemoveKey { provider } => remove_key(mut s, provider)
         .Theme => keep_theme(s.light)
+        .News => { let _ = keep_news(vault.news.keep(s.version, s.news.quiet)) }
         .Star(reply) => star(mut s, reply)
         .Plugin { id, command } => run_plugin(mut s, id, command)
         .PickFolder => {

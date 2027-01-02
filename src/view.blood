@@ -187,6 +187,7 @@ priv fn track(th: Look, mut v: ui.View<vault.app.Msg>, key: str, area: vault.app
 
 pub fn draw(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
     let th = look_of(s.light, s.editorial)
+    if s.news.open && !s.news.leaving { news(th, s, mut v); return }
     let base = v.style(ui.Style { bg: .Some(rgb(th.page)), font: ui.Font.sized(13.0, 0), color: .Some(rgb(th.text)) })
     v.stack("root", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
         v.col("frame", ui.Box { w: .Fill, h: .Fill }) { mut v =>
@@ -206,6 +207,12 @@ pub fn draw(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
         if s.palette is .Some(_) { palette(th, s, mut v) }
         if !(s.dialog is .None) { dialog(th, s, mut v) }
         if s.zoomed is .Some(slot) { zoom(th, s, slot, mut v) }
+        if s.news.leaving {
+            let cover = v.style(ui.Style { overlay: true, blocks_input: false })
+            v.col("cover", ui.Box { w: .Fill, h: .Fill, style: cover }) { mut v =>
+                for r in s.news.cover(s.w, s.h) { pixel(th, mut v, r, vault.news.COVER) }
+            }
+        }
         keys(s, mut v)
     }
     if !s.tabs.is_empty() && s.tabs[s.active].canvas is .Some(_) {
@@ -215,6 +222,98 @@ pub fn draw(s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
             .Leave => .Send(.CanvasLeave)
             _ => .Pass
         } }
+    }
+}
+
+priv fn pixel(th: Look, mut v: ui.View<vault.app.Msg>, r: vault.news.Run, size: f32) {
+    let ink: u32 = match r.tone {
+        0 => if th.editorial { 0x3a2a12 } else { 0x35101a }
+        1 => if th.editorial { 0x7a5520 } else { 0x7d1a24 }
+        2 => if th.editorial { 0xb9822d } else { 0xbd2a33 }
+        3 => if th.editorial { 0xf2bc5a } else { 0xf0656a }
+        vault.news.PAGE => th.page
+        _ => 0xfbf3ea
+    }
+    fill(mut v, r.x, r.y, r.w, size, rgb(ink))
+}
+
+/// What is new, one version at a time. It takes the whole window, so nothing under it is drawn.
+priv fn news(th: Look, s: vault.app.State, mut v: ui.View<vault.app.Msg>) {
+    let all = vault.news.releases()
+    let at = s.news.at
+    let side: f32 = 200.0
+    let w = std.num.max(s.w - side, 300.0)
+    let top = std.num.max(std.num.min((s.h * 0.36).floor(), 270.0), 150.0)
+    let wide = std.num.min(w - 80.0, 560.0)
+    let base = v.style(ui.Style { bg: .Some(rgb(th.page)), font: ui.Font.sized(13.0, 0), color: .Some(rgb(th.text)), clip_children: true })
+    v.row("news", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+        let rail = v.style(ui.Style { bg: .Some(rgb(th.back)) })
+        v.col("versions", ui.Box { w: fixed(side), h: .Fill, pad: ui.Insets { left: 12.0, top: 56.0, right: 12.0, bottom: 14.0 }, gap: 2.0, style: rail }) { mut v =>
+            put(mut v, "What's new", 24.0, 32.0, side - 30.0, 16.0, 2, th.text)
+            fill(mut v, side - 1.0, 0.0, 1.0, s.h, rgb(th.line))
+            for i in 0..all.len() {
+                let on = i == at
+                let style = v.style(if on { press(th, 6.0, .Some(rgb(th.raised))) } else { press(th, 6.0) })
+                v.row_ix(i, box_of(side - 24.0, 36.0, style)) { mut v =>
+                    if on { fill(mut v, 0.0, 10.0, 3.0, 16.0, rgb(th.red), 1.5) }
+                    put(mut v, all[i].version, 12.0, 18.0, 60.0, 13.5, 2, if on { th.text } else { th.soft })
+                    let day = all[i].day.clone()
+                    let dw = v.measure_text(day, ui.Font.sized(12.0, 0))
+                    put(mut v, day, side - 34.0 - dw, 18.0, dw, 12.0, 0, th.muted)
+                }
+                v.on_click(.NewsPick(i))
+                v.describe_click_label("BloodVault ${all[i].version}, ${all[i].day}")
+            }
+            v.space()
+            let label = if s.news.quiet { "Open after updates: off" } else { "Open after updates: on" }
+            choice(th, mut v, "quiet", label, side - 24.0, 28.0, false, .NewsQuiet)
+        }
+        v.col("release", ui.Box { w: fixed(w), h: .Fill }) { mut v =>
+            v.col("pixels", ui.Box { w: fixed(w), h: fixed(top) }) { mut v =>
+                let size = vault.news.cell(top)
+                for r in s.news.field(all[at].version, w, top) { pixel(th, mut v, r, size) }
+            }
+            v.on_input { move e => match e.kind {
+                .Move => .Send(.NewsOver(.Some((e.x, e.y))))
+                .Leave => .Send(.NewsOver(.None))
+                .Down { button: .Left, clicks: _ } => .Send(.NewsPress { x: e.x, y: e.y })
+                _ => .Pass
+            } }
+            v.col("notes", ui.Box { w: fixed(w), h: .Fill, pad: ui.Insets { left: 40.0, top: 42.0, right: 40.0 } }) { mut v =>
+                put(mut v, all[at].title, 40.0, 20.0, w - 80.0, 22.0, 2, th.text)
+                for i in 0..all[at].notes.len() {
+                    let n = all[at].notes[i]
+                    let button = !n.command.is_empty() && (!s.root.is_empty() || n.command == "settings") && (n.command != "retag" || !s.ix.tags.is_empty())
+                    let room = wide - (if button { 100.0 } else { 0.0 })
+                    v.row_ix(i, ui.Box { w: fixed(wide), h: fixed(44.0), align: .Center, justify: .End }) { mut v =>
+                        let title = fit(mut v, n.title, room, 14.0, 1)
+                        put(mut v, title, 0.0, 14.0, room, 14.0, 1, th.text)
+                        let about = fit(mut v, n.about, room, 12.5, 0)
+                        put(mut v, about, 0.0, 32.0, room, 12.5, 0, th.muted)
+                        if button { choice(th, mut v, "try", n.label, 84.0, 28.0, true, .NewsTry(n.command.clone())) }
+                    }
+                }
+            }
+            v.row("foot", ui.Box { w: fixed(w), h: fixed(52.0), align: .Center, pad: ui.Insets { left: 30.0, right: 40.0 } }) { mut v =>
+                choice(th, mut v, "page", "Full notes on GitHub", 150.0, 30.0, false, .NewsPage)
+                v.space()
+                let red = v.style(ui.Style { radius: 6.0, bg: .Some(rgb(th.red)), hover_bg: .Some(rgb(if th.editorial { 0xf2bc5a } else { 0xf04a4d })), pressed_bg: .Some(rgb(if th.editorial { 0xd4a046 } else { 0xc92f32 })) })
+                v.col("go", box_of(100.0, 30.0, red)) { mut v =>
+                    let text: str = if s.root.is_empty() { "Continue" } else { "Go to notes" }
+                    let tw = v.measure_text(text, ui.Font.sized(13.0, 1))
+                    put(mut v, text, (100.0 - tw) / 2.0, 15.0, tw, 13.0, 1, if th.editorial { 0x101216 } else { 0xffffff })
+                }
+                v.on_click(.NewsClose)
+                v.describe_click_label("Close what's new")
+            }
+        }
+        let none = ui.Mods {}
+        v.key(.Escape, none, .NewsClose)
+        v.key(.Enter, none, .NewsClose)
+        v.key(.Down, none, .NewsStep(false))
+        v.key(.Right, none, .NewsStep(false))
+        v.key(.Up, none, .NewsStep(true))
+        v.key(.Left, none, .NewsStep(true))
     }
 }
 

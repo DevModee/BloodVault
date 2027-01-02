@@ -1781,6 +1781,53 @@ test "recovering a long name leaves space for the suffix" {
     }
 }
 
+test "what's new opens after an update, runs commands and can be kept away" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost, std.tasks.PoolTasks, vault.disk.Birth, ui.WindowHost, ui.desktop.Host.Memory, ui.desktop.CredentialHost.Memory, vault.plugins.Js } {
+        for name in ["APPDATA", "XDG_CONFIG_HOME", "HOME"] { std.sim.EnvCtrl.set(name, "/settings") }
+        // A first installation: nothing to tell, and the version is written down.
+        let s = vault.app.State.new()
+        s.version = "0.9.1"
+        vault.work.load_news(mut s, "/notes")
+        assert !s.news.open
+        // The next version opens it, but not over a note opened from the file manager.
+        s.version = "0.9.2"
+        vault.work.load_news(mut s, "/notes/Plan.md")
+        assert !s.news.open
+        vault.work.load_news(mut s, "/notes")
+        assert s.news.open
+        send(mut s, .NewsStep(false))
+        send(mut s, .NewsStep(false))
+        send(mut s, .NewsStep(true))
+        assert s.news.at == 1
+        send(mut s, .NewsQuiet)
+        send(mut s, .NewsTry("settings"))
+        assert s.news.leaving && s.dialog is .Settings
+        let again = vault.app.State.new()
+        again.version = "0.9.2"
+        vault.work.load_news(mut again, "/notes")
+        assert !again.news.open && again.news.quiet
+        again.version = "0.9.3"
+        vault.work.load_news(mut again, "/notes")
+        assert !again.news.open && again.news.quiet
+        // It can still be asked for.
+        send(mut again, .News)
+        assert again.news.open
+        send(mut again, .NewsClose)
+        assert again.news.leaving
+    }
+}
+
+test "coming from a version that wrote nothing down counts as an update" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.SimDisk, std.sim.SimEnvStore, std.sim.SimHost } {
+        for name in ["APPDATA", "XDG_CONFIG_HOME", "HOME"] { std.sim.EnvCtrl.set(name, "/settings") }
+        let _ = vault.work.star_wanted()
+        let s = vault.app.State.new()
+        s.version = "0.9.2"
+        vault.work.load_news(mut s, "")
+        assert s.news.open
+    }
+}
+
 test "a star is asked for after some days, later again, and never after an answer" {
     assert vault.work.star_due("", 100) is .None
     assert vault.work.star_due("soon", 100) is .None
